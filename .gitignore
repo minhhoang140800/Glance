@@ -1,0 +1,4 @@
+/target
+/dist
+*.pdb
+/third_party/batteryhub/build

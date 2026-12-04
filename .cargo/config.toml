@@ -1,0 +1,4 @@
+# Build with Rust GNU (host x86_64-pc-windows-gnu) + WinLibs MinGW-w64 (MSVCRT). See BUILDING.md.
+# `source scripts/env.sh` first: it puts the toolchain on PATH and sets RUSTFLAGS.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
