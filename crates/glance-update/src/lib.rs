@@ -116,11 +116,7 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/CLOSEAPPLICATIONS",
-            "/RESTARTAPPLICATIONS",
-            "/TASKS=",
-            // Inno's /TASKS= clears previous selections. A following empty
-            // /MERGETASKS= preserves the stored selections or the defaults.
-            "/MERGETASKS=",
+            // No /TASKS: with UsePreviousTasks=yes a silent upgrade keeps the user's earlier choices.
             "/GLANCEUPDATE",
         ])
         .spawn()

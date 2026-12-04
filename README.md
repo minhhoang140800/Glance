@@ -1,0 +1,38 @@
+# Glance
+
+A small Windows tray app: machine metrics, wireless device batteries, quick actions and region capture.
+
+- **Panel** (`Ctrl+Shift+G` or the tray icon): CPU, memory, CPU/GPU temperature, device batteries, action buttons.
+- **Compact bar**: always-on-top strip with the metrics you pick; click the logo to open the panel. Hides when an app is full screen.
+- **Device batteries**: mice, keyboards, headsets and controllers through the BatteryHub drivers. Low-battery notice per device, the chosen device's percentage in the tray.
+- **Actions**: open an app or folder, mute, play/pause, next track, capture, and snippets (click to copy a text or an image).
+- **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close.
+- **Updates**: Settings › About & updates › Check for updates / Update now (GitHub Releases).
+
+## Install
+
+Download `Glance-Setup-<version>.exe` from [Releases](https://github.com/minhhoang140800/Glance/releases) and run it once.
+The installer asks for administrator rights one time: it installs the PawnIO sensor driver (CPU temperature) and registers
+two scheduled tasks, so Glance starts at sign-in and from the Start menu elevated, without UAC prompts afterwards.
+Settings live in `%APPDATA%\Glance` and survive updates.
+
+The setup file is not code-signed yet, so Windows SmartScreen may show "Windows protected your PC" on the first download:
+choose **More info › Run anyway**.
+
+## Build
+
+Windows x64, Git Bash, Rust GNU, WinLibs MinGW-w64 (MSVCRT) and Inno Setup 6. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+```bash
+source scripts/env.sh
+bash scripts/fetch-redist.sh          # PawnIO setup + modules, SHA-256 checked
+cargo test --workspace
+bash scripts/build-installer.sh       # dist/Glance-Setup-<version>.exe + .sha256
+```
+
+Release: bump `version` in `Cargo.toml`, commit, push a tag `v<version>`. The GitHub workflow builds and attaches the setup.
+
+## License
+
+GPL-3.0-or-later. Battery drivers from [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) (GPL-3.0),
+CPU temperature through [PawnIO](https://github.com/namazso/PawnIO) (driver installed by its official setup; modules LGPL-2.1).

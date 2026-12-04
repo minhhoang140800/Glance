@@ -76,9 +76,9 @@ pub fn render(face: &TrayFace) -> HICON {
     let light = crate::win::light_taskbar();
     let fg = if light { 0x14171C } else { 0xFFFFFF };
     match face {
-        TrayFace::Logo => draw_icon(size, |px| logo_pixels(px, size, light)),
+        TrayFace::Logo => logo_icon(size, light),
         TrayFace::Number { value, color } => {
-            let text = if *value >= 100 { "F".to_string() } else { value.to_string() };
+            let text = value.to_string();
             let col = if *color == 0 { fg } else { *color };
             text_icon(size, &text, col)
         }
@@ -86,29 +86,20 @@ pub fn render(face: &TrayFace) -> HICON {
     }
 }
 
-/// Glance mark rasterised on the pixel grid: three bars, the middle one mint.
-fn logo_pixels(px: &mut [u32], size: i32, light: bool) {
-    let s = size as f32 / 16.0;
-    let fg = if light { 0xFF14171C } else { 0xFFFFFFFF };
-    let mint = if light { 0xFF2E9E78 } else { 0xFF72DDB5 };
-    let bars = [(2.0, 5.0, 3.0, 9.0, fg), (6.5, 1.5, 3.0, 13.0, mint), (11.0, 7.0, 3.0, 7.0, fg)];
-    for (bx, by, bw, bh, c) in bars {
-        let (x0, y0) = ((bx * s).round() as i32, (by * s).round() as i32);
-        let (x1, y1) = (((bx + bw) * s).round() as i32, ((by + bh) * s).round() as i32);
-        for y in y0..y1.min(size) {
-            for x in x0..x1.min(size) {
-                // round the bar ends by skipping the four corner pixels when bars are wide enough
-                let corner = (x == x0 || x == x1 - 1) && (y == y0 || y == y1 - 1) && (x1 - x0) >= 3;
-                if !corner { px[(y * size + x) as usize] = c; }
-            }
+/// Glance mark from the pixel-tuned assets (white for dark taskbars, charcoal for light ones).
+fn logo_icon(size: i32, light: bool) -> HICON {
+    const DARK_TB: [(i32, &[u8]); 4] = [(16, include_bytes!("../../assets/tray-16.png")), (20, include_bytes!("../../assets/tray-20.png")), (24, include_bytes!("../../assets/tray-24.png")), (32, include_bytes!("../../assets/tray-32.png"))];
+    const LIGHT_TB: [(i32, &[u8]); 4] = [(16, include_bytes!("../../assets/tray-dark-16.png")), (20, include_bytes!("../../assets/tray-dark-20.png")), (24, include_bytes!("../../assets/tray-dark-24.png")), (32, include_bytes!("../../assets/tray-dark-32.png"))];
+    let set = if light { &LIGHT_TB } else { &DARK_TB };
+    // Exact size when available, otherwise the smallest larger asset scaled down.
+    let src = set.iter().find(|(s, _)| *s >= size).unwrap_or(&set[3]).1;
+    match crate::imageio::load_bgra_mem(src, size as u32) {
+        Some(bgra) => {
+            let px: Vec<u32> = bgra.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+            make_icon(size, &px)
         }
+        None => text_icon(size, "G", if light { 0x14171C } else { 0xFFFFFF }),
     }
-}
-
-fn draw_icon(size: i32, f: impl FnOnce(&mut [u32])) -> HICON {
-    let mut px = vec![0u32; (size * size) as usize];
-    f(&mut px);
-    make_icon(size, &px)
 }
 
 /// ARGB pixels (top-down) to an HICON.

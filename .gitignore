@@ -4,3 +4,9 @@
 /third_party/batteryhub/build
 /dist
 /target
+/installer/redist/pawnio/*.exe
+/installer/redist/pawnio/*.bin
+/installer/redist/pawnio/COPYING
+/installer/redist/pawnio/*-COPYING.txt
+/installer/redist/.download
+report.md

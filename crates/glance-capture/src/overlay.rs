@@ -1,24 +1,29 @@
-use std::{cell::RefCell, sync::Mutex};
+use std::{
+    cell::RefCell,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{w, Error, Result as WinResult, PCWSTR},
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
+    core::{Error, PCWSTR, Result as WinResult, w},
 };
 
 use crate::{
+    CaptureOptions, CaptureOutcome,
     desktop::{self, Desktop},
     export::{self, ComApartment, Exporter},
-    geometry::{handles, Handle, Layout, Point, Rect, COLORS},
-    render::{Button, Fonts, Graphics, Mark, Shape, Surface, Tool, View, ACTIONS, TOOLS},
-    CaptureOptions, CaptureOutcome,
+    geometry::{COLORS, Handle, Layout, Point, Rect, handles},
+    render::{ACTIONS, Button, Fonts, Graphics, Mark, Shape, Surface, TOOLS, Tool, View},
 };
 
 const CLASS: PCWSTR = w!("GlanceCaptureOverlay");
 const TOOLTIP_TIMER: usize = 1;
+const TOOLTIP_DELAY_MS: u32 = 550;
 const WAKE: u32 = WM_APP;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 static ACTIVE: Mutex<()> = Mutex::new(());
@@ -30,6 +35,13 @@ thread_local! {
 }
 
 pub fn run(opts: &CaptureOptions) -> Result<CaptureOutcome, String> {
+    run_overlay(opts, Session::show)
+}
+
+fn run_overlay<'a>(
+    opts: &'a CaptureOptions,
+    present: impl FnOnce(&mut Session<'a>) -> Result<(), String>,
+) -> Result<CaptureOutcome, String> {
     let _active = ACTIVE
         .try_lock()
         .map_err(|_| "A capture is already active".to_string())?;
@@ -59,9 +71,10 @@ pub fn run(opts: &CaptureOptions) -> Result<CaptureOutcome, String> {
         color: opts.default_color,
         palette: false,
         hot: None,
+        hover_since: None,
         tooltip: false,
     };
-    session.show()?;
+    present(&mut session)?;
     session.message_loop()
 }
 
@@ -99,6 +112,7 @@ impl Class {
                 hInstance: instance,
                 lpszClassName: CLASS,
                 lpfnWndProc: Some(window_proc),
+                hCursor: LoadCursorW(None, IDC_CROSS)?,
                 ..Default::default()
             };
             if RegisterClassW(&wc) == 0 {
@@ -200,6 +214,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_RBUTTONDOWN => Event::Right,
         WM_MOUSELEAVE => Event::Leave,
         WM_CAPTURECHANGED | WM_CANCELMODE => Event::CaptureLost,
+        WM_KEYDOWN if w.0 as u16 == VK_ESCAPE.0 && l.0 & (1 << 30) != 0 => return LRESULT(0),
         WM_KEYDOWN => Event::Key {
             key: w.0 as u16,
             ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
@@ -307,6 +322,7 @@ struct Session<'a> {
     color: u32,
     palette: bool,
     hot: Option<Hot>,
+    hover_since: Option<Instant>,
     tooltip: bool,
 }
 
@@ -375,10 +391,16 @@ impl Session<'_> {
                 redraw = self.drag.take_if(|drag| drag.monitor == index).is_some()
             }
             Event::Tooltip => {
-                redraw = self.hot.is_some_and(|hot| hot.monitor == index) && !self.tooltip;
-                self.tooltip |= redraw;
-                unsafe {
-                    let _ = KillTimer(Some(self.screens[index].window.0), TOOLTIP_TIMER);
+                redraw = self.hot.is_some_and(|hot| hot.monitor == index)
+                    && self.hover_since.is_some_and(|start| {
+                        start.elapsed() >= Duration::from_millis(u64::from(TOOLTIP_DELAY_MS))
+                    });
+                if redraw {
+                    self.tooltip = true;
+                    self.hover_since = None;
+                    unsafe {
+                        let _ = KillTimer(Some(self.screens[index].window.0), TOOLTIP_TIMER);
+                    }
                 }
             }
             Event::Move(point) => redraw = self.mouse_move(index, point),
@@ -562,13 +584,14 @@ impl Session<'_> {
             }
         }
         self.hot = hot;
+        self.hover_since = hot.map(|_| Instant::now());
         self.tooltip = false;
         if let Some(next) = hot {
             unsafe {
                 SetTimer(
                     Some(self.screens[next.monitor].window.0),
                     TOOLTIP_TIMER,
-                    550,
+                    TOOLTIP_DELAY_MS,
                     None,
                 );
             }
@@ -867,5 +890,46 @@ impl Session<'_> {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_closes_hidden_overlays_twice() -> Result<(), String> {
+        let opts = CaptureOptions {
+            default_color: 0xE5484D,
+            accent: 0x72DDB5,
+            save_dir: Default::default(),
+        };
+        for _ in 0..2 {
+            let mut windows = Vec::new();
+            let outcome = run_overlay(&opts, |session| {
+                for index in 0..session.screens.len() {
+                    let hwnd = session.screens[index].window.0;
+                    assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+                    session.paint(index)?;
+                    windows.push(hwnd);
+                }
+                unsafe {
+                    PostMessageW(
+                        Some(windows[0]),
+                        WM_KEYDOWN,
+                        WPARAM(VK_ESCAPE.0 as usize),
+                        LPARAM(1),
+                    )
+                }
+                .map_err(|e| format!("Post Escape: {e}"))
+            })?;
+            assert_eq!(outcome, CaptureOutcome::Cancelled);
+            assert!(
+                windows
+                    .into_iter()
+                    .all(|hwnd| !unsafe { IsWindow(Some(hwnd)) }.as_bool())
+            );
+        }
+        Ok(())
     }
 }

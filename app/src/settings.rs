@@ -25,7 +25,7 @@ pub const PAGE_ABOUT: usize = 4;
 const PAGES: [&str; 5] = ["General", "Panel & bar", "Devices", "Actions", "About & updates"];
 const PEN_COLORS: [(u32, &str); 6] = [(0xE5484D, "Red"), (0xF5A524, "Orange"), (0xF7D154, "Yellow"), (0x46A758, "Green"), (0x3E8EED, "Blue"), (0x111111, "Black")];
 
-const W: f32 = 680.0;
+const W: f32 = 760.0;
 const H: f32 = 540.0;
 const NAV_W: f32 = 176.0;
 const ROW: f32 = 48.0;
@@ -304,7 +304,7 @@ fn paint(app: &mut App) {
         match page {
             PAGE_GENERAL => {
                 x.heading(cx, y, "General"); y += 44.0;
-                x.label(cx, y, cw - 60.0, "Start Glance when I sign in", "Runs with administrator rights so temperatures can be read, without a UAC prompt");
+                x.label(cx, y, cw - 60.0, "Start Glance when I sign in", "Runs as administrator for the temperature sensors, with no UAC prompt");
                 match autostart {
                     Some(on) => x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::Autostart, ""),
                     None => { x.c.text("Not installed", R::new(cx + cw - 120.0, y, 120.0, ROW), Font::Small, MUTED, Align::Right); }
@@ -367,7 +367,7 @@ fn paint(app: &mut App) {
                     let item = views::metric_item(m.kind, &snap);
                     x.c.icon(item.icon, cx + 24.0, card.cy(), 20.0, TEXT);
                     x.c.text(m.kind.label(), R::new(cx + 46.0, y, 200.0, 44.0), Font::Label, TEXT, Align::Left);
-                    x.c.text(&item.value, R::new(cx + 230.0, y, 100.0, 44.0), Font::Label, MUTED, Align::Left);
+                    x.c.text(&item.value, R::new(cx + cw - 300.0, y, 100.0, 44.0), Font::Label, MUTED, Align::Right);
                     x.check(cx + cw - 180.0, card.cy(), m.panel, Cmd::MetricPanel(i), "Show in panel");
                     x.check(cx + cw - 124.0, card.cy(), m.bar, Cmd::MetricBar(i), "Show in bar");
                     x.icon_button(R::new(cx + cw - 72.0, y + 7.0, 30.0, 30.0), Icon::Up, Cmd::MetricMove(i, true), "Move up", i > 0);
@@ -376,7 +376,7 @@ fn paint(app: &mut App) {
                 }
                 if !crate::elevate::is_elevated() || snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) {
                     y += 6.0;
-                    let why = if snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) { "CPU temperature needs the PawnIO sensor driver. Reinstall Glance and keep \"Install sensor driver\" checked." } else { "CPU temperature needs administrator rights." };
+                    let why = if snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) { "CPU temperature needs the PawnIO driver. Run the Glance installer again to add it." } else { "CPU temperature needs administrator rights." };
                     x.c.text(why, R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
                     y += 24.0;
                 }
@@ -408,7 +408,7 @@ fn paint(app: &mut App) {
                             Some(v) => { let it = views::device_item(v, d.threshold); format!("{}{}", it.value, if v.stale { " · last read" } else if v.charging { " · charging" } else { "" }) }
                             None => "Not seen recently".into(),
                         };
-                        x.c.text(&crate::config::short(&name, 26), R::new(cx + 46.0, y + 6.0, cw - 360.0, 22.0), Font::Label, TEXT, Align::Left);
+                        x.c.text(&crate::config::short(&name, 30), R::new(cx + 46.0, y + 6.0, cw - 360.0 + 4.0, 22.0), Font::Label, TEXT, Align::Left);
                         x.c.text(&sub, R::new(cx + 46.0, y + 26.0, cw - 360.0, 18.0), Font::Small, MUTED, Align::Left);
                         x.check(cx + cw - 300.0, card.cy(), d.panel, Cmd::DevPanel(i), "Show in panel");
                         x.check(cx + cw - 252.0, card.cy(), d.bar, Cmd::DevBar(i), "Show in bar");
@@ -433,9 +433,9 @@ fn paint(app: &mut App) {
             }
             PAGE_ACTIONS => {
                 x.heading(cx, y, "Actions"); y += 44.0;
-                x.c.text("Buttons in the bottom row of the panel. Text and image snippets copy to the clipboard when clicked.", R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
+                x.c.text("Panel buttons. Text and image snippets copy to the clipboard when clicked.", R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
                 y += 30.0;
-                let adds: [(u8, Icon, &str); 8] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play / pause"), (6, Icon::Next, "Next track"), (7, Icon::Capture, "Capture")];
+                let adds: [(u8, Icon, &str); 8] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play"), (6, Icon::Next, "Next"), (7, Icon::Capture, "Capture")];
                 let bw = (cw - 7.0 * 8.0) / 8.0;
                 for (i, (k, icon, name)) in adds.iter().enumerate() {
                     let r = R::new(cx + i as f32 * (bw + 8.0), y, bw, 52.0);

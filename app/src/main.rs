@@ -8,6 +8,7 @@ mod config;
 mod elevate;
 mod gfx;
 mod imageio;
+mod keyhook;
 mod settings;
 mod state;
 mod tray;
@@ -36,6 +37,15 @@ pub fn log(line: &str) {
     }
 }
 
+/// Private bytes of this process in MB (for the log).
+pub fn private_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as _, c.cb); }
+    c.PrivateUsage as f64 / 1048576.0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
@@ -62,7 +72,7 @@ fn main() {
         // Lost a start-up race with another copy.
         return;
     }
-    log(&format!("start {} elevated={}", env!("CARGO_PKG_VERSION"), elevate::is_elevated()));
+    log(&format!("start {} elevated={} mem={:.1}MB", env!("CARGO_PKG_VERSION"), elevate::is_elevated(), private_mb()));
     let shared = state::Shared::new();
     app::run(shared);
     log("exit");

@@ -56,7 +56,6 @@ jobs:
               echo "Tag $RELEASE_TAG does not match Cargo.toml version $version." >&2
               exit 1
           fi
-          printf 'number=%s\n' "$version" >> "$GITHUB_OUTPUT"
           echo "number=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust GNU host
@@ -100,6 +99,10 @@ jobs:
             if (-not $iscc) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
           }
           (Split-Path -Parent $iscc) >> $env:GITHUB_PATH
+
+      - name: Fetch PawnIO redistributables
+        shell: bash
+        run: bash scripts/fetch-redist.sh
 
       - name: Test workspace
         run: cargo test --locked --workspace

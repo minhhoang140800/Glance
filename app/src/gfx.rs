@@ -115,7 +115,8 @@ impl Canvas {
             let _ = GetClientRect(hwnd, &mut rc);
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                // Software: small windows render fast on the CPU and the GPU driver (~35 MB) never loads.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: dpi, dpiY: dpi, usage: D2D1_RENDER_TARGET_USAGE_NONE, minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
@@ -467,16 +468,14 @@ impl Canvas {
         }
     }
 
-    /// Glance mark: a rounded "lens" frame with three readout bars (see assets/LOGO.md for the final
-    /// artwork; this vector version is used inside the UI).
+    /// Glance mark (assets/logo-mark.svg): a chamfered "G" frame with a mint readout bar.
     pub fn logo(&self, cx: f32, cy: f32, s: f32) {
-        let k = s / 24.0;
-        let bar = |x0: f32, y0: f32, h: f32, c: u32| {
-            self.fill(R::new(cx + (x0 - 12.0) * k, cy + (y0 - 12.0) * k, 3.6 * k, h * k), 1.8 * k, c);
-        };
-        bar(5.0, 9.0, 10.0, TEXT);
-        bar(10.2, 4.0, 15.0, MINT);
-        bar(15.4, 11.5, 7.5, TEXT);
+        const G: [(f32, f32); 20] = [(64.0, 32.0), (192.0, 32.0), (224.0, 64.0), (224.0, 80.0), (192.0, 80.0), (176.0, 64.0), (80.0, 64.0), (64.0, 80.0), (64.0, 176.0), (80.0, 192.0),
+            (176.0, 192.0), (192.0, 176.0), (192.0, 160.0), (224.0, 160.0), (224.0, 192.0), (192.0, 224.0), (64.0, 224.0), (32.0, 192.0), (32.0, 64.0), (64.0, 32.0)];
+        let k = s / 256.0;
+        let pts: Vec<(f32, f32)> = G.iter().map(|(x, y)| (cx + (x - 128.0) * k, cy + (y - 128.0) * k)).collect();
+        self.path(&pts, true, true, TEXT, 0.0);
+        self.fill(R::new(cx, cy - 16.0 * k, 96.0 * k, 32.0 * k), 0.0, MINT);
     }
 }
 

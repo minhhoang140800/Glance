@@ -72,6 +72,7 @@ pub struct App {
     capture_result: Arc<Mutex<Option<Result<glance_capture::CaptureOutcome, String>>>>,
     wm_taskbar_created: u32,
     last_hide: Instant,
+    open_started: Option<Instant>,
     deferred: Vec<Deferred>,
 }
 
@@ -141,6 +142,7 @@ pub fn run(shared: Arc<Shared>) {
         capture_result: Arc::new(Mutex::new(None)),
         wm_taskbar_created: taskbar_created,
         last_hide: Instant::now() - Duration::from_secs(5),
+        open_started: None,
         deferred: Vec::new(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -164,6 +166,7 @@ pub fn run(shared: Arc<Shared>) {
 
 impl App {
     fn start(&mut self) {
+        crate::log(&format!("ui created, mem {:.1} MB", crate::private_mb()));
         self.register_hotkeys();
         self.refresh(true);
         win::set_timer(self.main, T_FULLSCREEN, 1000);
@@ -173,6 +176,24 @@ impl App {
         if !crate::elevate::is_elevated() {
             crate::log("running without administrator rights: CPU temperature unavailable");
         }
+        // Test hooks: --open panel | bar | settings:<page> | toast
+        let args: Vec<String> = std::env::args().collect();
+        for w in args.windows(2).filter(|w| w[0] == "--open") {
+            match w[1].as_str() {
+                "panel" => self.show_panel(),
+                "bar" => self.show_bar(true),
+                "capture" => self.start_capture(false),
+                "toast" => self.push_toast(Toast { kind: ToastKind::LowBattery { device_icon: Icon::Gamepad }, title: "Low battery".into(), line: "Controller · 12%".into() }),
+                p if p.starts_with("settings:") => { let n = p[9..].parse().unwrap_or(0); self.open_settings(Some(n)); }
+                _ => {}
+            }
+        }
+        if !self.cfg.welcomed {
+            self.cfg.welcomed = true;
+            self.cfg.save();
+            let line = format!("{} opens the panel · {} captures", self.cfg.panel_hotkey.text(), self.cfg.capture_hotkey.text());
+            self.push_toast(Toast { kind: ToastKind::Info, title: "Glance is in the tray".into(), line });
+        }
         if !self.hotkey_errors.is_empty() {
             let line = self.hotkey_errors.join(", ");
             self.push_toast(Toast { kind: ToastKind::Warning, title: "Shortcut unavailable".into(), line: format!("{line} · change it in Settings") });
@@ -180,6 +201,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        crate::keyhook::uninstall();
         self.shared.stop();
         self.cfg.save();
         self.tray.remove();
@@ -203,11 +225,17 @@ impl App {
                 if hk.vk == 0 { continue; }
                 let mods = HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT;
                 if RegisterHotKey(Some(self.main), id, mods, hk.vk).is_err() {
+                    // Plain Print Screen is usually held by Snipping Tool: catch it with a keyboard hook.
+                    if id == HK_CAPTURE && hk.mods == 0 && hk.vk == VK_SNAPSHOT.0 as u32 && crate::keyhook::install(self.main) {
+                        crate::log("Print Screen taken by another app: using the keyboard hook");
+                        continue;
+                    }
                     crate::log(&format!("RegisterHotKey failed for {what} ({})", hk.text()));
                     self.hotkey_errors.push(format!("{} ({what})", hk.text()));
                 }
             }
         }
+        if !(self.cfg.capture_hotkey.mods == 0 && self.cfg.capture_hotkey.vk == VK_SNAPSHOT.0 as u32) { crate::keyhook::uninstall(); }
     }
 
     /// Tries a new hotkey; keeps the old one if Windows refuses it.
@@ -392,6 +420,7 @@ impl App {
 
     pub fn show_panel(&mut self) {
         if self.capturing { return; }
+        self.open_started = Some(Instant::now());
         self.refresh(false);
         self.layout_panel(true);
         unsafe {
@@ -809,6 +838,7 @@ impl App {
         let tip_text = self.tip_text.clone();
         let is_tip = hwnd == self.tip.hwnd;
         let (panel_h, bar_h, toast_h) = (self.panel.hwnd, self.bar.hwnd, self.toast.hwnd);
+        let opened = if hwnd == panel_h { self.open_started.take() } else { None };
         let surf: &mut Surface = if is_tip { &mut self.tip } else if let Some(s) = self.surface_mut(hwnd) { s } else { unsafe { let _ = EndPaint(hwnd, &ps); } return; };
         if surf.ensure_canvas() {
             let (hover, focus) = (surf.hover, surf.focused());
@@ -822,6 +852,7 @@ impl App {
             else if hwnd == toast_h { if let Some(t) = &toast { views::draw_toast(c, t, &mut hits, hover); } }
             else if is_tip { views::draw_tip(c, &tip_text); }
             let ok = c.end();
+            if let Some(t) = opened { crate::log(&format!("panel shown in {} ms", t.elapsed().as_millis())); }
             surf.hits = hits;
             surf.keep_focus(focus_id);
             if !ok { surf.canvas = None; win::invalidate(hwnd); }
@@ -962,6 +993,7 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            crate::keyhook::WM_APP_PRTSC => { self.start_capture(false); Some(LRESULT(0)) }
             WM_HOTKEY => {
                 match wp.0 as i32 {
                     HK_PANEL => self.toggle_panel_hotkey(),

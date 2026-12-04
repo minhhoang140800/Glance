@@ -116,11 +116,15 @@ pub fn start(shared: Arc<Shared>, notify: impl Fn() + Send + Sync + Clone + 'sta
 fn round1(v: Option<f32>) -> Option<i32> { v.map(|x| x.round() as i32) }
 
 fn metrics_loop(shared: Arc<Shared>, notify: impl Fn()) {
+    let m0 = crate::private_mb();
     let mut sensors = Sensors::new();
+    let m1 = crate::private_mb();
     let mut last_ram = Instant::now() - Duration::from_secs(60);
     let mut last_temp = Instant::now() - Duration::from_secs(60);
     // Prime the CPU counter so the first visible sample has a value.
     let _ = sensors.cpu_load();
+    let _ = sensors.gpu_temp();
+    crate::log(&format!("sensors: new {m0:.1} -> {m1:.1} MB, after first reads {:.1} MB", crate::private_mb()));
     {
         let mut s = shared.snap.lock().unwrap();
         s.cpu_temp_src = Some(sensors.cpu_temp_source());
@@ -161,7 +165,9 @@ fn battery_loop(shared: Arc<Shared>, notify: impl Fn()) {
     // Let the UI come up first; the first scan can take a few seconds.
     std::thread::sleep(Duration::from_millis(400));
     while !shared.quit.load(Ordering::Relaxed) {
+        let before = crate::private_mb();
         let polled = glance_battery::poll();
+        crate::log(&format!("battery poll: {} devices, mem {:.1} -> {:.1} MB", polled.len(), before, crate::private_mb()));
         let now = now_unix();
         {
             let mut s = shared.snap.lock().unwrap();

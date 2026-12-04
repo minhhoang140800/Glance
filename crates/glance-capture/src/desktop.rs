@@ -1,6 +1,5 @@
 use std::{ffi::c_void, mem::size_of, slice};
 use windows::{
-    core::{Error, Interface, Result},
     Win32::{
         Foundation::{HMODULE, LPARAM, RECT},
         Graphics::{
@@ -10,6 +9,7 @@ use windows::{
             Gdi::*,
         },
     },
+    core::{Error, Interface, PCWSTR, Result, w},
 };
 
 use crate::geometry::Rect;
@@ -52,7 +52,7 @@ pub fn freeze() -> std::result::Result<Vec<Desktop>, String> {
                 .and_then(|factory| duplicate(factory, monitor, bounds));
             let pixels = match duplicated {
                 Some(pixels) => pixels,
-                None => unsafe { bitblt(bounds) }
+                None => unsafe { bitblt(bounds).or_else(|_| bitblt_monitor(monitor, bounds)) }
                     .map_err(|err| format!("Capture monitor {bounds:?}: {err}"))?,
             };
             Ok(Desktop { bounds, pixels })
@@ -181,15 +181,33 @@ unsafe fn bitblt(bounds: Rect) -> Result<Vec<u8>> {
     if screen.0.is_null() {
         return Err(Error::from_thread());
     }
-    let memory = CreateCompatibleDC(Some(screen));
-    let result = if memory.0.is_null() {
-        Err(Error::from_thread())
-    } else {
-        let result = read_dib(screen, memory, bounds);
-        let _ = DeleteDC(memory);
-        result
-    };
+    let result = read_screen(screen, bounds);
     ReleaseDC(None, screen);
+    result
+}
+
+unsafe fn bitblt_monitor(monitor: HMONITOR, bounds: Rect) -> Result<Vec<u8>> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+        return Err(Error::from_thread());
+    }
+    let screen = CreateDCW(w!("DISPLAY"), PCWSTR(info.szDevice.as_ptr()), None, None);
+    if screen.0.is_null() {
+        return Err(Error::from_thread());
+    }
+    let result = read_screen(screen, Rect::at(0, 0, bounds.width(), bounds.height()));
+    let _ = DeleteDC(screen);
+    result
+}
+
+unsafe fn read_screen(screen: HDC, bounds: Rect) -> Result<Vec<u8>> {
+    let memory = CreateCompatibleDC(Some(screen));
+    if memory.0.is_null() {
+        return Err(Error::from_thread());
+    }
+    let result = read_dib(screen, memory, bounds);
+    let _ = DeleteDC(memory);
     result
 }
 
@@ -212,27 +230,31 @@ unsafe fn read_dib(screen: HDC, memory: HDC, r: Rect) -> Result<Vec<u8>> {
     let result = if old.0.is_null() {
         Err(Error::from_thread())
     } else {
-        let result = BitBlt(
-            memory,
-            0,
-            0,
-            r.width(),
-            r.height(),
-            Some(screen),
-            r.left,
-            r.top,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .map(|()| {
-            let _ = GdiFlush();
-            let mut pixels = slice::from_raw_parts(
-                bits.cast::<u8>(),
-                r.width() as usize * r.height() as usize * 4,
+        let blit = |operation| {
+            BitBlt(
+                memory,
+                0,
+                0,
+                r.width(),
+                r.height(),
+                Some(screen),
+                r.left,
+                r.top,
+                operation,
             )
-            .to_vec();
-            make_opaque(&mut pixels);
-            pixels
-        });
+        };
+        let result = blit(SRCCOPY | CAPTUREBLT)
+            .or_else(|_| blit(SRCCOPY))
+            .map(|()| {
+                let _ = GdiFlush();
+                let mut pixels = slice::from_raw_parts(
+                    bits.cast::<u8>(),
+                    r.width() as usize * r.height() as usize * 4,
+                )
+                .to_vec();
+                make_opaque(&mut pixels);
+                pixels
+            });
         SelectObject(memory, old);
         result
     };

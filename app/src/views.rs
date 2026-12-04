@@ -268,14 +268,18 @@ fn bar_items(v: &View) -> Vec<(Icon, String, u32, bool, String, Id)> {
 pub fn bar_width(v: &View) -> f32 {
     let mut w = 12.0 + 20.0 + 12.0;
     for (_, val, _, ch, _, _) in bar_items(v) { w += 1.0 + 12.0 + 18.0 + 6.0 + measure(&val, Font::ValueSmall) + if ch { 11.0 } else { 0.0 } + 12.0; }
-    w + 1.0 + 36.0
+    w
 }
 
 pub fn draw_bar(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id) {
     hits.clear();
     let w = bar_width(v);
     hits.push(Hit { id: Id::Drag, r: R::new(0.0, 0.0, w, BAR_H), tip: String::new(), focusable: false });
+    // The logo opens the panel (no separate expand arrow).
+    let logo = R::new(4.0, 3.0, 36.0, BAR_H - 6.0);
+    if hover == Id::Expand { c.fill(logo, 8.0, CARD_HOVER); }
     c.logo(12.0 + 10.0, BAR_H / 2.0, 19.0);
+    hits.push(Hit { id: Id::Expand, r: logo, tip: "Open panel".into(), focusable: false });
     let mut x = 12.0 + 20.0 + 12.0;
     for (icon, val, col, ch, tip, id) in bar_items(v) {
         c.line(x, 10.0, x, BAR_H - 10.0, LINE, 1.0);
@@ -288,11 +292,6 @@ pub fn draw_bar(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id) {
         hits.push(Hit { id, r: R::new(x - 6.0, 0.0, cell_w + 12.0, BAR_H), tip, focusable: false });
         x += cell_w + 12.0;
     }
-    c.line(x, 10.0, x, BAR_H - 10.0, LINE, 1.0);
-    let r = R::new(x + 3.0, 3.0, 30.0, 30.0);
-    if hover == Id::Expand { c.fill(r, 8.0, CARD_HOVER); }
-    c.icon(Icon::Expand, r.cx(), r.cy(), 17.0, TEXT);
-    hits.push(Hit { id: Id::Expand, r, tip: "Open panel".into(), focusable: false });
 }
 
 // ---------------------------------------------------------------- toast

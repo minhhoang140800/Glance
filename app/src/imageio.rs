@@ -20,3 +20,21 @@ pub fn load_bgra(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
         Ok((iw as usize, ih as usize, buf))
     }
 }
+
+/// Decodes an in-memory image (embedded PNG) and scales it to `size` x `size`, top-down BGRA.
+pub fn load_bgra_mem(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+    let f = crate::gfx::factories();
+    unsafe {
+        let stream = f.wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let dec = f.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let scaler = f.wic.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&frame, size, size, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let conv = f.wic.CreateFormatConverter().ok()?;
+        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), size * 4, &mut buf).ok()?;
+        Some(buf)
+    }
+}

@@ -141,6 +141,8 @@ pub struct Config {
     /// Devices already notified for the current low-battery episode (kept across restarts).
     pub alerts_fired: Vec<String>,
     pub show_new_devices: bool,
+    /// The first-run hint (tray icon may sit in the hidden-icons flyout) was shown.
+    pub welcomed: bool,
 }
 
 impl Default for Config {
@@ -169,6 +171,7 @@ impl Default for Config {
             last_update_check: 0,
             alerts_fired: Vec::new(),
             show_new_devices: true,
+            welcomed: false,
         }
     }
 }

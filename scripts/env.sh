@@ -14,3 +14,4 @@ export AR=ar
 GLANCE_TOOLS="${GLANCE_TOOLS:-D:/GlanceTools}"
 cp -u "$(dirname "${BASH_SOURCE[0]}")/nomanifest.specs" "$GLANCE_TOOLS/nomanifest.specs"
 export RUSTFLAGS="-C link-self-contained=no -C link-arg=-static -C target-feature=+crt-static -C link-arg=-specs=$GLANCE_TOOLS/nomanifest.specs"
+export ISCC="$INNO/ISCC.exe"

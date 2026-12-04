@@ -152,11 +152,11 @@ impl Layout {
     pub fn new(r: Rect, screen: Rect, dpi: f32) -> Self {
         let px = |n: f32| (n * dpi).round().max(1.0) as i32;
         let padding = px(4.0).min(screen.height() / 32).min(screen.width() / 16);
-        let button = px(34.0)
-            .min((screen.height() - 2 * padding) / TOOL_COUNT)
-            .min((screen.width() - 2 * padding) / ACTION_COUNT)
-            .max(1);
         let gap = px(10.0);
+        let button = px(34.0)
+            .min((screen.height() - 4 * padding) / (TOOL_COUNT + 1))
+            .min((screen.width() - 4 * padding) / 4)
+            .max(1);
         let width = button + 2 * padding;
         let height = button * TOOL_COUNT + 2 * padding;
         let (tool_x, tool_y) = if r.right + gap + width <= screen.right {
@@ -175,22 +175,22 @@ impl Layout {
         } else {
             r.bottom - gap - width
         };
-        let mut actions =
-            Rect::at(r.right - action_width, action_y, action_width, width).fit(screen);
+        let actions = Rect::at(r.right - action_width, action_y, action_width, width).fit(screen);
         if !actions.intersection(tools).empty() {
-            if tools.left >= screen.left + action_width + gap {
-                actions = Rect::at(
-                    tools.left - action_width - gap,
-                    action_y,
-                    action_width,
-                    width,
-                )
-                .fit(screen);
-            } else if tools.right + action_width + gap <= screen.right {
-                actions = Rect::at(tools.right + gap, action_y, action_width, width).fit(screen);
-            } else if actions.top >= screen.top + height + gap {
-                tools = Rect::at(tool_x, actions.top - height - gap, width, height).fit(screen);
-            }
+            // Preserve the action bar's right alignment. Move the tool bar by
+            // the smallest amount that keeps every action and tool reachable.
+            tools = [
+                Rect::at(actions.left - width, tools.top, width, height),
+                Rect::at(actions.right, tools.top, width, height),
+                Rect::at(tools.left, actions.top - height, width, height),
+                Rect::at(tools.left, actions.bottom, width, height),
+            ]
+            .into_iter()
+            .filter(|candidate| candidate.intersection(screen) == *candidate)
+            .min_by_key(|candidate| {
+                (candidate.left - tools.left).abs() + (candidate.top - tools.top).abs()
+            })
+            .unwrap_or(tools);
         }
 
         let palette_width = button * 4 + 2 * padding;
@@ -293,11 +293,18 @@ mod tests {
         assert!(layout.actions.bottom < region.top);
 
         let layout = Layout::new(screen, screen, 1.5);
+        assert_eq!(layout.actions.right, screen.right);
         assert!(layout.tools.left > screen.left + screen.width() / 2);
         assert!(layout.actions.top > screen.top + screen.height() / 2);
         assert!(layout.actions.intersection(layout.tools).empty());
         for rect in [layout.tools, layout.actions, layout.palette, layout.label] {
             assert_eq!(rect.intersection(screen), rect);
         }
+
+        let compact = Rect::at(0, 0, 180, 300);
+        let layout = Layout::new(compact, compact, 2.0);
+        assert_eq!(layout.actions.right, compact.right);
+        assert!(layout.actions.intersection(layout.tools).empty());
+        assert_eq!(layout.swatch(6).width(), layout.button);
     }
 }
