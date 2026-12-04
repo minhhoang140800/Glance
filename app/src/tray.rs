@@ -100,9 +100,11 @@ impl Tray {
             };
             let fg = if light { 0x14171C } else { 0xFFFFFF };
             let icon = d.icon;
-            self.devices[pos].1.set(hwnd, format!("{icon:?}|{}|{light}", d.tip), &d.tip, move || glyph_icon(icon, fg));
+            // Windows puts a newly added icon to the left of the previous one: add the percentage first
+            // so a fresh pair reads glyph, then percentage.
             let (text, col) = (d.text.clone(), if d.color == 0 { fg } else { d.color });
             self.devices[pos].2.set(hwnd, format!("{text}|{col}|{}", d.tip), &d.tip, move || text_icon(tray_size(), &text, col));
+            self.devices[pos].1.set(hwnd, format!("{icon:?}|{}|{light}", d.tip), &d.tip, move || glyph_icon(icon, fg));
         }
     }
 
@@ -137,10 +139,29 @@ fn glyph_icon(icon: crate::gfx::Icon, fg: u32) -> HICON {
 }
 
 fn glyph_pixels(icon: crate::gfx::Icon, fg: u32, size: i32) -> Option<Vec<u32>> {
-    let (c, bmp) = crate::gfx::Canvas::offscreen(size as u32)?;
     let s = size as f32;
+    // First pass at a safe scale to measure the drawn shape, then draw again so the shape itself
+    // (not its 24-unit design box) fills the icon: up to the full width and ~80% of the height.
+    let probe = glyph_render(icon, fg, size, s / 2.0, s / 2.0, s * 0.6)?;
+    let (mut x0, mut y0, mut x1, mut y1) = (size, size, -1, -1);
+    for (i, p) in probe.iter().enumerate() {
+        if p >> 24 > 24 {
+            let (x, y) = ((i as i32) % size, (i as i32) / size);
+            x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+        }
+    }
+    if x1 < x0 { return Some(probe); }
+    let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+    let f = ((s - 1.0) / bw).min((s * 0.8).round() / bh);
+    let (bcx, bcy) = ((x0 + x1 + 1) as f32 / 2.0, (y0 + y1 + 1) as f32 / 2.0);
+    let (cx, cy) = (s / 2.0 - (bcx - s / 2.0) * f, s / 2.0 - (bcy - s / 2.0) * f);
+    glyph_render(icon, fg, size, cx, cy, s * 0.6 * f)
+}
+
+fn glyph_render(icon: crate::gfx::Icon, fg: u32, size: i32, cx: f32, cy: f32, scale: f32) -> Option<Vec<u32>> {
+    let (c, bmp) = crate::gfx::Canvas::offscreen(size as u32)?;
     c.begin_transparent();
-    c.icon(icon, s / 2.0, s / 2.0, s * 0.95, fg);
+    c.icon(icon, cx, cy, scale, fg);
     if !c.end() { return None; }
     drop(c);
     let mut px = vec![0u8; (size * size * 4) as usize];
@@ -269,29 +290,38 @@ fn make_icon(size: i32, px: &[u32]) -> HICON {
     }
 }
 
-/// Draws digits as large as the icon allows, using GDI text into a 32-bit DIB.
+/// Draws digits as large as the icon allows (regular weight), using GDI text into a 32-bit DIB,
+/// then centres the drawn ink in the icon.
 fn text_icon(size: i32, text: &str, rgb: u32) -> HICON {
+    match text_pixels(size, text, rgb) { Some(px) => make_icon(size, &px), None => HICON::default() }
+}
+
+fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
     unsafe {
+        // Draw on a canvas twice the icon size so nothing clips before the ink is measured.
+        let big = size * 2;
         let bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: big, biHeight: -big, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
         ReleaseDC(None, screen);
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return HICON::default() };
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return None };
         let old = SelectObject(dc, bmp.into());
-        // Fit: two digits fill the width; one digit or "F" uses the same height.
+        // Fit: the text fills the width; short text is capped by the height.
         let mut height = size + size / 8;
-        let face: Vec<u16> = "Segoe UI Semibold".encode_utf16().chain(std::iter::once(0)).collect();
+        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
         let w: Vec<u16> = text.encode_utf16().collect();
+        // One character uses the size of two digits, so "5" is not taller than "90".
+        let fit: Vec<u16> = if w.len() < 2 { "00".encode_utf16().collect() } else { w.clone() };
         let mut font = HFONT::default();
-        for _ in 0..12 {
-            font = CreateFontW(-height, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
+        for _ in 0..16 {
+            font = CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
             let prev = SelectObject(dc, font.into());
             let mut sz = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+            let _ = GetTextExtentPoint32W(dc, &fit, &mut sz);
             SelectObject(dc, prev);
             if sz.cx <= size + 1 { break; }
             let _ = DeleteObject(font.into());
@@ -300,24 +330,37 @@ fn text_icon(size: i32, text: &str, rgb: u32) -> HICON {
         let prev_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0x00FFFFFF));
-        let mut rc = RECT { left: -2, top: -2, right: size + 2, bottom: size + 2 };
+        let mut rc = RECT { left: 0, top: 0, right: big, bottom: big };
         let mut wm = w.clone();
         DrawTextW(dc, &mut wm, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, prev_font);
         let _ = DeleteObject(font.into());
-        // Use the rendered luminance as alpha, tinted with the wanted colour.
-        let n = (size * size) as usize;
-        let src = std::slice::from_raw_parts(bits as *const u32, n);
+        let src = std::slice::from_raw_parts(bits as *const u32, (big * big) as usize);
+        let lum = |p: u32| ((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF);
+        // Ink bounds, then the offset that centres them in the icon.
+        let (mut x0, mut y0, mut x1, mut y1) = (big, big, -1, -1);
+        for (i, &p) in src.iter().enumerate() {
+            if lum(p) > 0 {
+                let (x, y) = ((i as i32) % big, (i as i32) / big);
+                x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+            }
+        }
+        let (dx, dy) = if x1 < x0 { (size / 2, size / 2) } else { ((x0 + x1 + 1 - size) / 2, (y0 + y1 + 1 - size) / 2) };
         let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-        let px: Vec<u32> = src.iter().map(|&p| {
-            let a = ((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF);
-            // Icons take straight (not premultiplied) alpha.
-            if a == 0 { 0 } else { (a << 24) | (r << 16) | (g << 8) | b }
-        }).collect();
+        let mut px = vec![0u32; (size * size) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let (sx, sy) = (x + dx, y + dy);
+                if sx < 0 || sy < 0 || sx >= big || sy >= big { continue; }
+                // Rendered luminance as alpha, tinted with the wanted colour (icons take straight alpha).
+                let a = lum(src[(sy * big + sx) as usize]);
+                if a != 0 { px[(y * size + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b; }
+            }
+        }
         SelectObject(dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
-        make_icon(size, &px)
+        Some(px)
     }
 }
 
@@ -334,5 +377,13 @@ mod glyph_tests {
             let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
             let _ = std::fs::write(std::env::temp_dir().join(format!("glance-glyph-{size}.argb")), bytes);
         }
+        // Sample tray row at 16 px for a visual check: glyphs and numbers.
+        let mut row: Vec<Vec<u32>> = Vec::new();
+        for icon in [crate::gfx::Icon::Mouse, crate::gfx::Icon::Keyboard, crate::gfx::Icon::Gamepad, crate::gfx::Icon::Headset] {
+            row.push(super::glyph_pixels(icon, 0xFFFFFF, 16).expect("glyph"));
+        }
+        for t in ["90", "100", "5", "47"] { row.push(super::text_pixels(16, t, 0xFFFFFF).expect("text")); }
+        let bytes: Vec<u8> = row.iter().flat_map(|px| px.iter().flat_map(|v| v.to_le_bytes())).collect();
+        let _ = std::fs::write(std::env::temp_dir().join("glance-row-16.argb"), bytes);
     }
 }

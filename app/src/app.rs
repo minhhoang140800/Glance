@@ -873,7 +873,11 @@ impl App {
             let r = glance_update::download(&rel, &mut progress).and_then(|path| {
                 crate::log(&format!("update: downloaded {}, starting installer", path.display()));
                 if crate::elevate::is_elevated() {
-                    crate::elevate::run_detached(&path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK")
+                    // cmd waits for setup (start /wait: setup is a GUI program), then starts Glance through its task, even if the
+                    // installer's own restart step did not run.
+                    let cmd = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\cmd.exe");
+                    let args = format!("/c \"start \"\" /wait \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK & schtasks.exe /Run /TN Glance\"", path.display());
+                    crate::elevate::run_detached(&cmd, &args)
                 } else {
                     glance_update::launch_installer(&path)
                 }

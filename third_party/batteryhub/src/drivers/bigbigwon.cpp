@@ -42,7 +42,7 @@ bool Query(const HidColl& c, int& percent, bool& charging, std::wstring* log) {
         n = d.SetOutputAndRead({ 0x00, 0xA5, 0x04, 0x04, 0xAD }, r, 400);
     }
     ULONGLONG end = GetTickCount64() + 800;
-    for (int tries = 0; tries < 12; tries++) {
+    for (int tries = 0; tries <= 12; tries++) {
         if (n > 0 && log) {
             std::wstring hex = L"  reply:";
             for (int i = 0; i < n && i < 16; i++) { wchar_t b[4]; swprintf(b, 4, L" %02X", r[i]); hex += b; }
@@ -50,7 +50,7 @@ bool Query(const HidColl& c, int& percent, bool& charging, std::wstring* log) {
         }
         int o = n > 0 ? ReplyAt(r, n) : -1;
         if (o >= 0) { percent = r[o + 3]; charging = r[o + 4] == 0x01; return true; }
-        if ((LONGLONG)end - (LONGLONG)GetTickCount64() <= 0) break;
+        if (tries == 12 || (LONGLONG)end - (LONGLONG)GetTickCount64() <= 0) break;
         n = d.Read(r, 200);
     }
     say(L"  no power-info reply");
@@ -91,7 +91,7 @@ std::wstring ProbeBigBigWon() {
             int percent = -1;
             bool charging = false;
             if (Query(c, percent, charging, &out)) {
-                swprintf(line, 200, L"  => battery %d%%%s\n", percent, charging ? L", charging" : L"");
+                swprintf(line, 200, L"  => battery %d%%%ls\n", percent, charging ? L", charging" : L"");
                 out += line;
             }
         }
