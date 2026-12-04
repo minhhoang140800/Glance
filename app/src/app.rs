@@ -30,6 +30,8 @@ const T_TIP: usize = 2;
 const T_TOAST: usize = 3;
 const T_FLASH: usize = 4;
 const T_UPDATE_CHECK: usize = 5;
+/// A single click that opens the panel waits this long for a possible double click (opens Settings).
+const T_CLICK: usize = 6;
 
 pub const MAIN_TITLE: &str = "Glance (main)";
 
@@ -79,6 +81,11 @@ pub struct App {
     /// Last processed cursor position per window, to ignore synthetic WM_MOUSEMOVE.
     last_move: (HWND, (i32, i32)),
     deferred: Vec<Deferred>,
+    /// Panel opening held back until the double-click time has passed.
+    pending_show: bool,
+    /// The release that ends a double click on the strip must not count as a new click.
+    swallow_up: bool,
+    last_dbl: Instant,
 }
 
 thread_local! {
@@ -152,6 +159,9 @@ pub fn run(shared: Arc<Shared>) {
         bar_swapped: false,
         last_move: (HWND::default(), (i32::MIN, i32::MIN)),
         deferred: Vec::new(),
+        pending_show: false,
+        swallow_up: false,
+        last_dbl: Instant::now() - Duration::from_secs(5),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| a.start());
@@ -425,6 +435,7 @@ impl App {
     }
 
     pub fn show_panel(&mut self) {
+        self.pending_show = false;
         if self.capturing { return; }
         self.open_started = Some(Instant::now());
         self.refresh(false);
@@ -448,6 +459,7 @@ impl App {
     }
 
     pub fn hide_panel(&mut self) {
+        self.pending_show = false;
         if !win::is_visible(self.panel.hwnd) { return; }
         win::hide(self.panel.hwnd);
         self.hide_tip();
@@ -459,6 +471,25 @@ impl App {
             }
         }
         self.update_demand();
+    }
+
+    /// Click on the strip or the tray icon: hide at once, but hold the opening back for a double click.
+    fn click_toggle(&mut self) {
+        if win::is_visible(self.panel.hwnd) || self.last_hide.elapsed() <= Duration::from_millis(250) { self.toggle_panel(); }
+        else { self.defer_show(); }
+    }
+
+    fn defer_show(&mut self) {
+        self.pending_show = true;
+        win::set_timer(self.main, T_CLICK, unsafe { GetDoubleClickTime() });
+    }
+
+    /// Double click on the strip, the bar or the tray icon: Settings, on the page for what was clicked.
+    fn double_click(&mut self, page: usize) {
+        win::kill_timer(self.main, T_CLICK);
+        self.pending_show = false;
+        self.hide_tip();
+        self.open_settings(Some(page));
     }
 
     pub fn toggle_panel(&mut self) {
@@ -516,8 +547,17 @@ impl App {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let snap = (16.0 * s) as i32;
         let (mut x, mut y) = (r.left, r.top);
-        for edge in [m.rect.bottom, m.work.bottom] { if (edge - r.bottom).abs() < snap { y = edge - h; } }
-        for edge in [m.rect.top, m.work.top] { if (r.top - edge).abs() < snap { y = edge; } }
+        // Over a top or bottom taskbar: centre it in the taskbar band and keep x free (snapping to the
+        // band's edges made any spot except flush with the bottom unreachable).
+        let cy = (r.top + r.bottom) / 2;
+        let band = if cy >= m.work.bottom && m.rect.bottom > m.work.bottom { Some((m.work.bottom, m.rect.bottom)) }
+            else if cy < m.work.top && m.work.top > m.rect.top { Some((m.rect.top, m.work.top)) } else { None };
+        if let Some((top, bottom)) = band {
+            y = if h <= bottom - top { top + (bottom - top - h) / 2 } else if cy >= m.work.bottom { m.rect.bottom - h } else { m.rect.top };
+        } else {
+            for edge in [m.rect.bottom, m.work.bottom] { if (edge - r.bottom).abs() < snap { y = edge - h; } }
+            for edge in [m.rect.top, m.work.top] { if (r.top - edge).abs() < snap { y = edge; } }
+        }
         for edge in [m.rect.right, m.work.right] { if (edge - r.right).abs() < snap { x = edge - w; } }
         for edge in [m.rect.left, m.work.left] { if (r.left - edge).abs() < snap { x = edge; } }
         let (x, y) = win::clamp_to_monitor(x, y, w, h);
@@ -550,9 +590,9 @@ impl App {
     fn check_fullscreen(&mut self) {
         if self.capturing { return; }
         let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
-        let full = win::fullscreen_app_active(&ours);
+        let full = win::fullscreen_monitors(&ours);
         let bar_mon = win::monitor_of(self.bar.hwnd).handle;
-        let should_hide = self.cfg.hide_on_fullscreen && self.cfg.bar_visible && full.map(|m| m == bar_mon).unwrap_or(false);
+        let should_hide = self.cfg.hide_on_fullscreen && self.cfg.bar_visible && full.contains(&bar_mon);
         if should_hide && !self.fullscreen_hidden {
             self.fullscreen_hidden = true;
             win::hide(self.bar.hwnd);
@@ -564,9 +604,9 @@ impl App {
         }
         // The strip sits on the primary taskbar: hide it while a full-screen app covers that monitor.
         let primary = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
-        self.strip.set_fullscreen(full == Some(primary));
+        self.strip.set_fullscreen(full.contains(&primary));
         self.strip.update();
-        if full.is_none() { self.next_toast(); }
+        if full.is_empty() { self.next_toast(); }
     }
 
     /// Shows the next queued toast unless one is open or an app is full screen.
@@ -762,8 +802,7 @@ impl App {
             }
         } else if hwnd == self.bar.hwnd {
             match id {
-                Id::Expand => self.show_panel(),
-                Id::Metric(_) | Id::Device(_) => self.show_panel(),
+                Id::Expand | Id::Metric(_) | Id::Device(_) => self.defer_show(),
                 _ => {}
             }
         } else if hwnd == self.toast.hwnd {
@@ -930,7 +969,10 @@ impl App {
         if hwnd == self.strip.hwnd {
             return match msg {
                 WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-                WM_LBUTTONUP => { self.toggle_panel(); Some(LRESULT(0)) }
+                // A new press starts a new click; the release of a double click is swallowed.
+                WM_LBUTTONDOWN => { self.swallow_up = false; Some(LRESULT(0)) }
+                WM_LBUTTONUP => { if !std::mem::take(&mut self.swallow_up) { self.click_toggle(); } Some(LRESULT(0)) }
+                WM_LBUTTONDBLCLK => { self.swallow_up = true; self.double_click(crate::settings::PAGE_DEVICES); Some(LRESULT(0)) }
                 WM_RBUTTONUP => { self.tray_menu(); Some(LRESULT(0)) }
                 _ => None,
             };
@@ -996,6 +1038,17 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if hwnd == self.bar.hwnd => { self.tray_menu(); Some(LRESULT(0)) }
+            WM_LBUTTONDBLCLK if hwnd == self.bar.hwnd => {
+                let (x, y) = win::lparam_xy(lp);
+                let id = self.bar.id_at(x, y);
+                let page = match id {
+                    Id::Device(_) => crate::settings::PAGE_DEVICES,
+                    Id::Metric(_) => crate::settings::PAGE_PANEL,
+                    _ => crate::settings::PAGE_GENERAL,
+                };
+                self.double_click(page);
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN if hwnd == self.panel.hwnd => {
                 let vk = VIRTUAL_KEY(wp.0 as u16);
                 match vk {
@@ -1054,7 +1107,8 @@ impl App {
             if new_hover != s.hover { s.hover = new_hover; win::invalidate(hwnd); }
         }
         if let Some((nx, ny)) = moved_to {
-            unsafe { let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            // Stay above the taskbar (also topmost) while dragged over it.
+            unsafe { let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE); }
             self.hide_tip();
             return;
         }
@@ -1071,7 +1125,12 @@ impl App {
                 let ev = (lp.0 & 0xFFFF) as u32;
                 match ev {
                     // Version 4 icons send NIN_SELECT for a left click (raw button messages too: ignored).
-                    NIN_SELECT_ | NIN_KEYSELECT_ => self.toggle_panel(),
+                    NIN_KEYSELECT_ => self.toggle_panel(),
+                    NIN_SELECT_ => {
+                        // The second click of a double click on the tray icon also reports a select: ignore it.
+                        if self.last_dbl.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64) { self.click_toggle(); }
+                    }
+                    WM_LBUTTONDBLCLK => { self.double_click(crate::settings::PAGE_GENERAL); self.last_dbl = Instant::now(); }
                     WM_CONTEXTMENU => self.tray_menu(),
                     _ => {}
                 }
@@ -1090,6 +1149,7 @@ impl App {
                 match wp.0 {
                     T_FULLSCREEN => { self.check_fullscreen(); self.keep_on_top(); }
                     T_TIP => self.show_tip(),
+                    T_CLICK => { win::kill_timer(self.main, T_CLICK); if std::mem::take(&mut self.pending_show) { self.show_panel(); } }
                     T_TOAST => self.close_toast(),
                     T_FLASH => { win::kill_timer(self.main, T_FLASH); self.flash = None; self.refresh(false); }
                     T_UPDATE_CHECK => {

@@ -80,9 +80,53 @@ fn anchor() -> Option<(RECT, i32, f32)> {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(tb).max(96) as f32;
         let notify = FindWindowExW(Some(tb), None, windows::core::w!("TrayNotifyWnd"), PCWSTR::null()).unwrap_or_default();
         let mut nr = RECT::default();
-        let right = if !notify.is_invalid() && GetWindowRect(notify, &mut nr).is_ok() && nr.left > r.left { nr.left } else { r.right - (240.0 * dpi / 96.0) as i32 };
+        let mut right = if !notify.is_invalid() && GetWindowRect(notify, &mut nr).is_ok() && nr.left > r.left { nr.left } else { r.right - (240.0 * dpi / 96.0) as i32 };
+        // The weather / Widgets button sits right next to the tray when taskbar icons are left-aligned:
+        // end the strip before it instead of covering it.
+        if let Some(w) = widgets_button(tb, right) {
+            if w.right <= right + 4 && w.right >= right - (300.0 * dpi / 96.0) as i32 && w.left > (r.left + r.right) / 2 { right = right.min(w.left); }
+        }
         Some((r, right - (4.0 * dpi / 96.0) as i32, dpi))
     }
+}
+
+/// Screen rect of the taskbar's Widgets (weather) button, looked up through UI Automation. Cached for
+/// 5 s (the strip is re-placed every second) and refreshed at once when the tray edge moves.
+fn widgets_button(tb: HWND, tray_left: i32) -> Option<RECT> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    thread_local! {
+        static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+        static CACHE: RefCell<Option<(Instant, i32, Option<RECT>)>> = const { RefCell::new(None) };
+    }
+    if let Some((at, left, rect)) = CACHE.with(|c| *c.borrow()) {
+        if left == tray_left && at.elapsed() < Duration::from_secs(5) { return rect; }
+    }
+    let found = UIA.with(|u| unsafe {
+        let mut u = u.borrow_mut();
+        if u.is_none() {
+            // Short timeouts: this runs on the UI thread and Explorer may be slow to answer.
+            let a: Option<IUIAutomation2> = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok();
+            if let Some(a) = &a { let _ = a.SetConnectionTimeout(300); let _ = a.SetTransactionTimeout(300); }
+            *u = match a { Some(a) => windows::core::Interface::cast(&a).ok(), None => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        }
+        let uia = u.as_ref()?;
+        let root = uia.ElementFromHandle(tb).ok()?;
+        use windows::Win32::System::Variant::*;
+        let mut v = VARIANT::default();
+        (*v.Anonymous.Anonymous).vt = VT_BSTR;
+        (*v.Anonymous.Anonymous).Anonymous.bstrVal = std::mem::ManuallyDrop::new(windows::core::BSTR::from("WidgetsButton"));
+        let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &v);
+        let _ = VariantClear(&mut v);
+        let cond = cond.ok()?;
+        let e = root.FindFirst(TreeScope_Descendants, &cond).ok()?;
+        let r = e.CurrentBoundingRectangle().ok()?;
+        (r.right > r.left).then_some(r)
+    });
+    CACHE.with(|c| *c.borrow_mut() = Some((Instant::now(), tray_left, found)));
+    found
 }
 
 /// Premultiplied BGRA pixels of the strip.
@@ -163,6 +207,30 @@ mod tests {
             assert!(opaque_cols(g0, g0 + GLYPH * s) > 4, "glyph missing");
             assert!(opaque_cols(g0 + (GLYPH + GAP) * s, g0 + widths[0]) > 6, "digits missing");
             let _ = std::fs::write(std::env::temp_dir().join(format!("glance-strip-{w}x{h}.bgra")), &px);
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// Lists UI Automation elements of the taskbar (manual: cargo test probe_taskbar -- --nocapture).
+    #[test]
+    #[ignore]
+    fn probe_taskbar() {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Accessibility::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let tb = FindWindowW(windows::core::w!("Shell_TrayWnd"), windows::core::PCWSTR::null()).unwrap();
+            let root = uia.ElementFromHandle(tb).unwrap();
+            let all = root.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition().unwrap()).unwrap();
+            for i in 0..all.Length().unwrap() {
+                let e = all.GetElement(i).unwrap();
+                let r = e.CurrentBoundingRectangle().unwrap();
+                println!("{:?} | {:?} | {:?} | {},{},{},{}", e.CurrentAutomationId().unwrap_or_default(), e.CurrentClassName().unwrap_or_default(), e.CurrentName().unwrap_or_default(), r.left, r.top, r.right, r.bottom);
+            }
         }
     }
 }
