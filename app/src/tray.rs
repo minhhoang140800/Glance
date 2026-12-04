@@ -1,0 +1,187 @@
+//! Notification-area icon: the Glance mark, or the chosen device's percentage drawn at the tray size.
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_TRAY: u32 = WM_APP + 1;
+const UID: u32 = 1;
+
+pub struct Tray { hwnd: HWND, icon: HICON, added: bool, last_key: String }
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum TrayFace { Logo, Number { value: u8, color: u32 }, Text { text: String, color: u32 } }
+
+impl Tray {
+    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, icon: HICON::default(), added: false, last_key: String::new() } }
+
+    pub fn set(&mut self, face: &TrayFace, tip: &str) {
+        let key = format!("{face:?}|{tip}|{}", crate::win::light_taskbar());
+        if self.added && key == self.last_key { return; }
+        self.last_key = key;
+        let new_icon = render(face);
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: UID,
+            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: new_icon,
+            ..Default::default()
+        };
+        let t: Vec<u16> = tip.encode_utf16().take(127).collect();
+        nid.szTip[..t.len()].copy_from_slice(&t);
+        unsafe {
+            if !self.added || !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            }
+            if !self.icon.is_invalid() { let _ = DestroyIcon(self.icon); }
+        }
+        self.icon = new_icon;
+    }
+
+    /// Explorer restarted (TaskbarCreated): add the icon again.
+    pub fn readd(&mut self) { self.added = false; self.last_key.clear(); }
+
+    pub fn remove(&mut self) {
+        let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: UID, ..Default::default() };
+        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+        self.added = false;
+    }
+
+    /// Screen rect of the icon (to anchor the panel), if the shell reports it.
+    pub fn rect(&self) -> Option<RECT> {
+        let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: self.hwnd, uID: UID, ..Default::default() };
+        unsafe { Shell_NotifyIconGetRect(&id).ok() }
+    }
+}
+
+impl Drop for Tray { fn drop(&mut self) { self.remove(); unsafe { if !self.icon.is_invalid() { let _ = DestroyIcon(self.icon); } } } }
+
+fn tray_dpi() -> u32 {
+    unsafe {
+        let tray = FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        if tray.is_invalid() { 96 } else { windows::Win32::UI::HiDpi::GetDpiForWindow(tray).max(96) }
+    }
+}
+
+/// Renders the tray icon at the shell's small-icon size for the taskbar DPI.
+pub fn render(face: &TrayFace) -> HICON {
+    let dpi = tray_dpi();
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+    let light = crate::win::light_taskbar();
+    let fg = if light { 0x14171C } else { 0xFFFFFF };
+    match face {
+        TrayFace::Logo => draw_icon(size, |px| logo_pixels(px, size, light)),
+        TrayFace::Number { value, color } => {
+            let text = if *value >= 100 { "F".to_string() } else { value.to_string() };
+            let col = if *color == 0 { fg } else { *color };
+            text_icon(size, &text, col)
+        }
+        TrayFace::Text { text, color } => text_icon(size, text, if *color == 0 { fg } else { *color }),
+    }
+}
+
+/// Glance mark rasterised on the pixel grid: three bars, the middle one mint.
+fn logo_pixels(px: &mut [u32], size: i32, light: bool) {
+    let s = size as f32 / 16.0;
+    let fg = if light { 0xFF14171C } else { 0xFFFFFFFF };
+    let mint = if light { 0xFF2E9E78 } else { 0xFF72DDB5 };
+    let bars = [(2.0, 5.0, 3.0, 9.0, fg), (6.5, 1.5, 3.0, 13.0, mint), (11.0, 7.0, 3.0, 7.0, fg)];
+    for (bx, by, bw, bh, c) in bars {
+        let (x0, y0) = ((bx * s).round() as i32, (by * s).round() as i32);
+        let (x1, y1) = (((bx + bw) * s).round() as i32, ((by + bh) * s).round() as i32);
+        for y in y0..y1.min(size) {
+            for x in x0..x1.min(size) {
+                // round the bar ends by skipping the four corner pixels when bars are wide enough
+                let corner = (x == x0 || x == x1 - 1) && (y == y0 || y == y1 - 1) && (x1 - x0) >= 3;
+                if !corner { px[(y * size + x) as usize] = c; }
+            }
+        }
+    }
+}
+
+fn draw_icon(size: i32, f: impl FnOnce(&mut [u32])) -> HICON {
+    let mut px = vec![0u32; (size * size) as usize];
+    f(&mut px);
+    make_icon(size, &px)
+}
+
+/// ARGB pixels (top-down) to an HICON.
+fn make_icon(size: i32, px: &[u32]) -> HICON {
+    unsafe {
+        let bi = BITMAPV5HEADER {
+            bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: size, bV5Height: -size, bV5Planes: 1, bV5BitCount: 32, bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00FF0000, bV5GreenMask: 0x0000FF00, bV5BlueMask: 0x000000FF, bV5AlphaMask: 0xFF000000,
+            ..Default::default()
+        };
+        let hdc = GetDC(None);
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(Some(hdc), &bi as *const _ as *const BITMAPINFO, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        ReleaseDC(None, hdc);
+        if !bits.is_null() { std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len()); }
+        let mask = CreateBitmap(size, size, 1, 1, None);
+        let ii = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&ii).unwrap_or_default();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+/// Draws digits as large as the icon allows, using GDI text into a 32-bit DIB.
+fn text_icon(size: i32, text: &str, rgb: u32) -> HICON {
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        ReleaseDC(None, screen);
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return HICON::default() };
+        let old = SelectObject(dc, bmp.into());
+        // Fit: two digits fill the width; one digit or "F" uses the same height.
+        let mut height = size + size / 8;
+        let face: Vec<u16> = "Segoe UI Semibold".encode_utf16().chain(std::iter::once(0)).collect();
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let mut font = HFONT::default();
+        for _ in 0..12 {
+            font = CreateFontW(-height, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
+            let prev = SelectObject(dc, font.into());
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+            SelectObject(dc, prev);
+            if sz.cx <= size + 1 { break; }
+            let _ = DeleteObject(font.into());
+            height -= 1;
+        }
+        let prev_font = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FFFFFF));
+        let mut rc = RECT { left: -2, top: -2, right: size + 2, bottom: size + 2 };
+        let mut wm = w.clone();
+        DrawTextW(dc, &mut wm, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, prev_font);
+        let _ = DeleteObject(font.into());
+        // Use the rendered luminance as alpha, tinted with the wanted colour.
+        let n = (size * size) as usize;
+        let src = std::slice::from_raw_parts(bits as *const u32, n);
+        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        let px: Vec<u32> = src.iter().map(|&p| {
+            let a = ((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF);
+            // Icons take straight (not premultiplied) alpha.
+            if a == 0 { 0 } else { (a << 24) | (r << 16) | (g << 8) | b }
+        }).collect();
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        make_icon(size, &px)
+    }
+}

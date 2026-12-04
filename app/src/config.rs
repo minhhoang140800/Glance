@@ -1,0 +1,275 @@
+//! User settings, stored in %APPDATA%\Glance\config.json. Never in the install dir, so updates keep it.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetricKind { Cpu, Ram, CpuTemp, GpuTemp }
+
+impl MetricKind {
+    pub const ALL: [MetricKind; 4] = [MetricKind::Cpu, MetricKind::Ram, MetricKind::CpuTemp, MetricKind::GpuTemp];
+    pub fn label(self) -> &'static str {
+        match self {
+            MetricKind::Cpu => "CPU usage",
+            MetricKind::Ram => "Memory",
+            MetricKind::CpuTemp => "CPU temperature",
+            MetricKind::GpuTemp => "GPU temperature",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetricTile { pub kind: MetricKind, pub panel: bool, pub bar: bool }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCfg {
+    pub key: String,
+    /// Last name seen, so hidden or sleeping devices are still listed in Settings.
+    pub name: String,
+    pub kind: String,
+    pub panel: bool,
+    pub bar: bool,
+    /// Low-battery threshold in percent, 0 = no notification.
+    pub threshold: u8,
+}
+
+impl Default for DeviceCfg {
+    fn default() -> Self {
+        DeviceCfg { key: String::new(), name: String::new(), kind: "other".into(), panel: true, bar: false, threshold: 20 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Action {
+    App { path: String, label: String },
+    Folder { path: String, label: String },
+    Mute,
+    PlayPause,
+    NextTrack,
+    Capture,
+    Text { text: String, label: String },
+    /// `path` is a copy inside %APPDATA%\Glance\snippets.
+    Image { path: String, label: String },
+}
+
+impl Action {
+    pub fn title(&self) -> String {
+        match self {
+            Action::App { label, path } => non_empty(label).unwrap_or_else(|| file_stem(path)),
+            Action::Folder { label, path } => non_empty(label).unwrap_or_else(|| file_stem(path)),
+            Action::Mute => "Mute".into(),
+            Action::PlayPause => "Play / pause".into(),
+            Action::NextTrack => "Next track".into(),
+            Action::Capture => "Capture region".into(),
+            Action::Text { label, text } => non_empty(label).unwrap_or_else(|| short(text, 24)),
+            Action::Image { label, path } => non_empty(label).unwrap_or_else(|| file_stem(path)),
+        }
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> { let t = s.trim(); if t.is_empty() { None } else { Some(t.to_string()) } }
+fn file_stem(p: &str) -> String {
+    let p = p.trim_end_matches(['\\', '/']);
+    std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
+}
+pub fn short(s: &str, n: usize) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= n { one_line } else { one_line.chars().take(n.saturating_sub(1)).collect::<String>() + "…" }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotkey { pub mods: u32, pub vk: u32 }
+
+pub const MOD_ALT: u32 = 1;
+pub const MOD_CONTROL: u32 = 2;
+pub const MOD_SHIFT: u32 = 4;
+pub const MOD_WIN: u32 = 8;
+
+impl Hotkey {
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        if self.mods & MOD_CONTROL != 0 { s += "Ctrl+"; }
+        if self.mods & MOD_SHIFT != 0 { s += "Shift+"; }
+        if self.mods & MOD_ALT != 0 { s += "Alt+"; }
+        if self.mods & MOD_WIN != 0 { s += "Win+"; }
+        s + &vk_name(self.vk)
+    }
+}
+
+pub fn vk_name(vk: u32) -> String {
+    match vk {
+        0x2C => "Print Screen".into(),
+        0x20 => "Space".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap().to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0xC0 => "`".into(),
+        _ => format!("Key {vk:#04x}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedPos {
+    /// Top-left in physical pixels.
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub schema: u32,
+    pub metrics: Vec<MetricTile>,
+    pub devices: Vec<DeviceCfg>,
+    /// Device key whose percentage replaces the logo in the tray.
+    pub tray_device: Option<String>,
+    pub actions: Vec<Action>,
+    pub panel_hotkey: Hotkey,
+    pub capture_hotkey: Hotkey,
+    pub panel_pos: Option<SavedPos>,
+    pub bar_pos: Option<SavedPos>,
+    pub pinned: bool,
+    pub bar_visible: bool,
+    pub hide_on_fullscreen: bool,
+    pub save_dir: Option<PathBuf>,
+    pub pen_color: u32,
+    pub auto_update_check: bool,
+    pub last_update_check: u64,
+    /// Devices already notified for the current low-battery episode (kept across restarts).
+    pub alerts_fired: Vec<String>,
+    pub show_new_devices: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            schema: SCHEMA,
+            metrics: vec![
+                MetricTile { kind: MetricKind::Cpu, panel: true, bar: true },
+                MetricTile { kind: MetricKind::Ram, panel: true, bar: true },
+                MetricTile { kind: MetricKind::CpuTemp, panel: true, bar: false },
+                MetricTile { kind: MetricKind::GpuTemp, panel: true, bar: true },
+            ],
+            devices: Vec::new(),
+            tray_device: None,
+            actions: vec![Action::Folder { path: String::new(), label: String::new() }, Action::Mute, Action::PlayPause, Action::NextTrack, Action::Capture],
+            panel_hotkey: Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: 0x47 },
+            capture_hotkey: Hotkey { mods: 0, vk: 0x2C },
+            panel_pos: None,
+            bar_pos: None,
+            pinned: false,
+            bar_visible: false,
+            hide_on_fullscreen: true,
+            save_dir: None,
+            pen_color: 0xE5484D,
+            auto_update_check: true,
+            last_update_check: 0,
+            alerts_fired: Vec::new(),
+            show_new_devices: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        base.join("Glance")
+    }
+    pub fn path() -> PathBuf { Self::dir().join("config.json") }
+
+    pub fn load() -> Config {
+        let mut c = match std::fs::read(Self::path()) {
+            Ok(bytes) => serde_json::from_slice::<Config>(&bytes).unwrap_or_else(|e| {
+                crate::log(&format!("config.json unreadable ({e}), keeping a copy and using defaults"));
+                let _ = std::fs::copy(Self::path(), Self::dir().join("config.broken.json"));
+                Config::default()
+            }),
+            Err(_) => {
+                let mut c = Config::default();
+                // First run: point the folder tile at the user's Downloads.
+                if let Some(home) = std::env::var_os("USERPROFILE") {
+                    let dl = PathBuf::from(home).join("Downloads");
+                    if let Some(Action::Folder { path, .. }) = c.actions.first_mut() { *path = dl.to_string_lossy().into_owned(); }
+                }
+                c
+            }
+        };
+        c.normalize();
+        c
+    }
+
+    /// Repairs lists edited by hand or written by an older version.
+    pub fn normalize(&mut self) {
+        self.schema = SCHEMA;
+        for k in MetricKind::ALL {
+            if !self.metrics.iter().any(|m| m.kind == k) { self.metrics.push(MetricTile { kind: k, panel: false, bar: false }); }
+        }
+        let mut seen = Vec::new();
+        self.metrics.retain(|m| { let fresh = !seen.contains(&m.kind); seen.push(m.kind); fresh });
+        let mut keys = Vec::new();
+        self.devices.retain(|d| { let fresh = !d.key.is_empty() && !keys.contains(&d.key); keys.push(d.key.clone()); fresh });
+        for d in &mut self.devices { d.threshold = d.threshold.min(90); }
+        self.actions.truncate(24);
+    }
+
+    pub fn save(&self) {
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = dir.join("config.json.tmp");
+        match serde_json::to_vec_pretty(self) {
+            Ok(bytes) => {
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, Self::path());
+                }
+            }
+            Err(e) => crate::log(&format!("config save failed: {e}")),
+        }
+    }
+
+    pub fn save_dir(&self) -> PathBuf {
+        if let Some(p) = &self.save_dir { return p.clone(); }
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        home.join("Pictures").join("Glance")
+    }
+
+    pub fn device(&self, key: &str) -> Option<&DeviceCfg> { self.devices.iter().find(|d| d.key == key) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_roundtrip() {
+        let c = Config::default();
+        let s = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(c, back);
+        assert_eq!(c.panel_hotkey.text(), "Ctrl+Shift+G");
+        assert_eq!(c.capture_hotkey.text(), "Print Screen");
+        assert_eq!(c.pen_color, 0xE5484D);
+    }
+
+    #[test]
+    fn old_or_partial_config_is_repaired() {
+        let mut c: Config = serde_json::from_str(r#"{"metrics":[{"kind":"Cpu","panel":true,"bar":true},{"kind":"Cpu","panel":false,"bar":false}],
+            "devices":[{"key":"a","threshold":200},{"key":"a"},{"key":""}]}"#).unwrap();
+        c.normalize();
+        assert_eq!(c.metrics.len(), 4);
+        assert!(c.metrics[0].panel);
+        assert_eq!(c.devices.len(), 1);
+        assert_eq!(c.devices[0].threshold, 90);
+        assert!(c.auto_update_check, "missing fields take defaults");
+    }
+
+    #[test]
+    fn action_titles() {
+        assert_eq!(Action::App { path: r"C:\Apps\Code.exe".into(), label: "".into() }.title(), "Code");
+        assert_eq!(Action::Folder { path: r"C:\Users\me\Downloads\".into(), label: "".into() }.title(), "Downloads");
+        assert_eq!(Action::Text { text: "hello\n  world".into(), label: "".into() }.title(), "hello world");
+        assert_eq!(short("abcdefghij", 5), "abcd…");
+    }
+}

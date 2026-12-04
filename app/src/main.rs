@@ -1,1 +1,69 @@
-fn main(){ println!("hello glance"); }
+#![windows_subsystem = "windows"]
+//! Glance: machine metrics, wireless device batteries, quick actions and region capture for Windows.
+
+mod actions;
+mod alerts;
+mod app;
+mod config;
+mod elevate;
+mod gfx;
+mod imageio;
+mod settings;
+mod state;
+mod tray;
+mod ui;
+mod views;
+mod win;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Appends a line to %APPDATA%\Glance\glance.log (kept under 512 KB).
+pub fn log(line: &str) {
+    use std::io::Write;
+    let dir = config::Config::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("glance.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("glance.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {line}", state::now_unix());
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+
+    // Already running: show its panel instead.
+    let title = win::wide(app::MAIN_TITLE);
+    if let Ok(existing) = unsafe { FindWindowW(win::CLASS, PCWSTR(title.as_ptr())) } {
+        if !existing.is_invalid() {
+            unsafe { let _ = PostMessageW(Some(existing), app::WM_APP_SHOW, WPARAM(0), LPARAM(0)); }
+            return;
+        }
+    }
+    // Started without rights (Start menu, Explorer): hand over to the elevated scheduled task.
+    if !no_elevate && !elevate::is_elevated() && elevate::task_exists() && elevate::run_task() {
+        return;
+    }
+    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\GlanceSingleInstance")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // Lost a start-up race with another copy.
+        return;
+    }
+    log(&format!("start {} elevated={}", env!("CARGO_PKG_VERSION"), elevate::is_elevated()));
+    let shared = state::Shared::new();
+    app::run(shared);
+    log("exit");
+}

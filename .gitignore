@@ -2,3 +2,5 @@
 /dist
 *.pdb
 /third_party/batteryhub/build
+/dist
+/target

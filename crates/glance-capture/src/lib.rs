@@ -18,4 +18,12 @@ pub enum CaptureOutcome { Copied, Saved(PathBuf), Cancelled }
 /// Freezes all monitors, lets the user select and annotate, returns when done.
 /// Blocking: creates its windows on the calling thread and pumps its own message loop,
 /// so call it from a dedicated thread.
-pub fn run(opts: &CaptureOptions) -> Result<CaptureOutcome, String> { let _ = opts; Ok(CaptureOutcome::Cancelled) }
+pub fn run(opts: &CaptureOptions) -> Result<CaptureOutcome, String> {
+    overlay::run(opts)
+}
+
+mod desktop;
+mod export;
+mod geometry;
+mod overlay;
+mod render;

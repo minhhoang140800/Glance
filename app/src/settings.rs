@@ -1,0 +1,850 @@
+//! Settings window: drawn with the same Direct2D style as the panel. Pages: General, Panel & bar,
+//! Devices, Actions, About & updates. Text snippets are edited in two native EDIT controls.
+use crate::app::{with_app, App, UpdateState};
+use crate::config::{Action, Hotkey, MetricKind, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use crate::gfx::*;
+use crate::ui::{Hit, Id, Surface};
+use crate::views;
+use crate::win;
+use std::cell::Cell;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const PAGE_GENERAL: usize = 0;
+pub const PAGE_PANEL: usize = 1;
+pub const PAGE_DEVICES: usize = 2;
+pub const PAGE_ACTIONS: usize = 3;
+pub const PAGE_ABOUT: usize = 4;
+const PAGES: [&str; 5] = ["General", "Panel & bar", "Devices", "Actions", "About & updates"];
+const PEN_COLORS: [(u32, &str); 6] = [(0xE5484D, "Red"), (0xF5A524, "Orange"), (0xF7D154, "Yellow"), (0x46A758, "Green"), (0x3E8EED, "Blue"), (0x111111, "Black")];
+
+const W: f32 = 680.0;
+const H: f32 = 540.0;
+const NAV_W: f32 = 176.0;
+const ROW: f32 = 48.0;
+
+thread_local! {
+    static EDIT_HWNDS: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Cmd {
+    Page(usize),
+    Autostart,
+    ChangeHotkey(bool),
+    FixPrintScreen,
+    PickSaveDir,
+    Pen(u32),
+    FullscreenHide,
+    MetricPanel(usize),
+    MetricBar(usize),
+    MetricMove(usize, bool),
+    ToggleBar,
+    TogglePin,
+    DevPanel(usize),
+    DevBar(usize),
+    DevThreshold(usize, i32),
+    DevTray(usize),
+    DevMove(usize, bool),
+    DevForget(usize),
+    NewDevices,
+    Rescan,
+    ActMove(usize, bool),
+    ActRemove(usize),
+    ActEdit(usize),
+    Add(u8),
+    EditorSave,
+    EditorCancel,
+    CheckUpdates,
+    InstallUpdate,
+    AutoUpdate,
+    OpenUrl(String),
+    OpenLogs,
+}
+
+struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
+
+pub struct Settings {
+    pub surface: Surface,
+    pub page: usize,
+    scroll: f32,
+    content_h: f32,
+    cmds: Vec<Cmd>,
+    capturing_key: Option<bool>,
+    message: Option<(String, bool)>,
+    editor: Option<Editor>,
+    autostart: Option<bool>,
+}
+
+impl Settings {
+    pub fn create(app: &App) -> Settings {
+        let title = win::wide("Glance Settings");
+        let hwnd = unsafe {
+            CreateWindowExW(WS_EX_APPWINDOW, win::CLASS, PCWSTR(title.as_ptr()), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(win::hinstance()), None).unwrap_or_default()
+        };
+        win::style_dark(hwnd, true);
+        let _ = app;
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, message: None, editor: None, autostart: crate::elevate::autostart_enabled() }
+    }
+
+    pub fn owns(&self, hwnd: HWND) -> bool {
+        hwnd == self.surface.hwnd || self.editor.as_ref().map(|e| e.label == hwnd || e.text == hwnd).unwrap_or(false)
+    }
+
+    pub fn show(&mut self) {
+        let hwnd = self.surface.hwnd;
+        if !win::is_visible(hwnd) {
+            let (cx, cy) = win::cursor();
+            let m = win::monitor_at(cx, cy);
+            let s = m.dpi / 96.0;
+            let mut rc = RECT { left: 0, top: 0, right: (W * s) as i32, bottom: (H * s) as i32 };
+            unsafe { let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, false, WS_EX_APPWINDOW, m.dpi as u32); }
+            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            let x = (m.work.left + m.work.right - w) / 2;
+            let y = (m.work.top + m.work.bottom - h) / 2;
+            unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER); }
+            self.surface.resize_canvas();
+        }
+        self.autostart = crate::elevate::autostart_enabled();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        win::invalidate(hwnd);
+    }
+
+    fn close_editor(&mut self) {
+        if let Some(e) = self.editor.take() {
+            unsafe {
+                let _ = DestroyWindow(e.label);
+                let _ = DestroyWindow(e.text);
+                let _ = DeleteObject(e.font.into());
+            }
+            EDIT_HWNDS.with(|c| c.set((0, 0)));
+        }
+    }
+
+    fn open_editor(&mut self, index: Option<usize>, label: &str, text: &str) {
+        self.close_editor();
+        let hwnd = self.surface.hwnd;
+        let s = win::dpi_of(hwnd) / 96.0;
+        let mk = |multi: bool, content: &str| unsafe {
+            let mut style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            if multi { style |= WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32); style &= !WINDOW_STYLE(ES_AUTOHSCROLL as u32); }
+            let t = win::wide(&content.replace("\r\n", "\n").replace('\n', "\r\n"));
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR(t.as_ptr()), style, 0, 0, 10, 10, Some(hwnd), None, Some(win::hinstance()), None).unwrap_or_default()
+        };
+        let label_h = mk(false, label);
+        let text_h = mk(true, text);
+        let face = win::wide("Segoe UI");
+        let font = unsafe { CreateFontW(-((14.0 * s) as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr())) };
+        unsafe {
+            for h in [label_h, text_h] {
+                SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                let _ = SetWindowTheme(h, w!("DarkMode_CFD"), PCWSTR::null());
+            }
+            let _ = SetFocus(Some(text_h));
+        }
+        EDIT_HWNDS.with(|c| c.set((label_h.0 as isize, text_h.0 as isize)));
+        self.editor = Some(Editor { index, label: label_h, text: text_h, font });
+        self.page = PAGE_ACTIONS;
+        win::invalidate(hwnd);
+    }
+
+    fn place_editor(&self, label_r: R, text_r: R) {
+        let Some(e) = &self.editor else { return };
+        let s = win::dpi_of(self.surface.hwnd) / 96.0;
+        let px = |r: R| ((r.x * s) as i32, (r.y * s) as i32, (r.w * s) as i32, (r.h * s) as i32);
+        unsafe {
+            let (x, y, w, h) = px(label_r);
+            let _ = SetWindowPos(e.label, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let (x, y, w, h) = px(text_r);
+            let _ = SetWindowPos(e.text, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+fn edit_text(h: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(h);
+        let mut buf = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(h, &mut buf);
+        String::from_utf16_lossy(&buf[..got as usize]).replace("\r\n", "\n")
+    }
+}
+
+/// Ctrl+A in the snippet editor; Tab moves between its two fields.
+pub fn pre_translate(msg: &MSG) -> bool {
+    let (l, t) = EDIT_HWNDS.with(|c| c.get());
+    if l == 0 { return false; }
+    let h = msg.hwnd.0 as isize;
+    if (h == l || h == t) && msg.message == WM_KEYDOWN {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if ctrl && msg.wParam.0 == 'A' as usize {
+            unsafe { SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+            return true;
+        }
+        if msg.wParam.0 == VK_TAB.0 as usize {
+            let next = if h == l { t } else { l };
+            unsafe { let _ = SetFocus(Some(HWND(next as _))); }
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Ctx<'a> { c: &'a mut Canvas, hits: &'a mut Vec<Hit>, cmds: &'a mut Vec<Cmd>, hover: Id }
+
+impl Ctx<'_> {
+    fn id(&mut self, cmd: Cmd) -> Id { self.cmds.push(cmd); Id::S(self.cmds.len() as u32 - 1) }
+    fn hot(&self, id: Id) -> bool { self.hover == id }
+
+    fn button(&mut self, r: R, text: &str, cmd: Cmd, primary: bool, tip: &str) {
+        let id = self.id(cmd);
+        let hot = self.hot(id);
+        if primary { self.c.fill(r, 8.0, if hot { 0x86E6C3 } else { MINT }); } else { self.c.fill(r, 8.0, if hot { 0x2C323D } else { CARD_HOVER }); self.c.stroke(r, 8.0, LINE, 1.0); }
+        self.c.text(text, r, Font::Label, if primary { BG } else { TEXT }, Align::Center);
+        self.hits.push(Hit { id, r, tip: tip.into(), focusable: true });
+    }
+
+    fn icon_button(&mut self, r: R, icon: Icon, cmd: Cmd, tip: &str, enabled: bool) {
+        let id = self.id(cmd);
+        if enabled && self.hot(id) { self.c.fill(r, 7.0, CARD_HOVER); }
+        self.c.icon(icon, r.cx(), r.cy(), 17.0, if enabled { TEXT } else { 0x3A404A });
+        if enabled { self.hits.push(Hit { id, r, tip: tip.into(), focusable: true }); }
+    }
+
+    fn toggle(&mut self, x: f32, cy: f32, on: bool, cmd: Cmd, tip: &str) {
+        let id = self.id(cmd);
+        let r = R::new(x, cy - 11.0, 40.0, 22.0);
+        self.c.fill(r, 11.0, if on { MINT } else { if self.hot(id) { 0x3A404A } else { 0x2E343E } });
+        let kx = if on { r.right() - 11.0 } else { r.x + 11.0 };
+        self.c.circle(kx, cy, 7.5, if on { BG } else { TEXT }, 0.0, true);
+        self.hits.push(Hit { id, r: R::new(x - 4.0, cy - 16.0, 48.0, 32.0), tip: tip.into(), focusable: true });
+    }
+
+    fn check(&mut self, x: f32, cy: f32, on: bool, cmd: Cmd, tip: &str) {
+        let id = self.id(cmd);
+        let r = R::new(x, cy - 9.0, 18.0, 18.0);
+        if on { self.c.fill(r, 5.0, MINT); self.c.icon(Icon::Check, r.cx(), r.cy(), 14.0, BG); } else { self.c.stroke(r, 5.0, if self.hot(id) { MUTED } else { 0x4A515C }, 1.5); }
+        self.hits.push(Hit { id, r: r.inset(-6.0), tip: tip.into(), focusable: true });
+    }
+
+    fn label(&mut self, x: f32, y: f32, w: f32, title: &str, sub: &str) {
+        if sub.is_empty() {
+            self.c.text(title, R::new(x, y, w, ROW), Font::Label, TEXT, Align::Left);
+        } else {
+            self.c.text(title, R::new(x, y + 5.0, w, 22.0), Font::Label, TEXT, Align::Left);
+            self.c.text(sub, R::new(x, y + 24.0, w, 18.0), Font::Small, MUTED, Align::Left);
+        }
+    }
+
+    fn heading(&mut self, x: f32, y: f32, text: &str) { self.c.text(text, R::new(x, y, 400.0, 30.0), Font::Title, TEXT, Align::Left); }
+    fn divider(&mut self, x: f32, y: f32, w: f32) { self.c.line(x, y, x + w, y, LINE, 1.0); }
+}
+
+fn paint(app: &mut App) {
+    let Some(st) = app.settings.as_mut() else { return };
+    let hwnd = st.surface.hwnd;
+    let mut ps = PAINTSTRUCT::default();
+    unsafe { BeginPaint(hwnd, &mut ps); }
+    if !st.surface.ensure_canvas() { unsafe { let _ = EndPaint(hwnd, &ps); } return; }
+    let mut hits = Vec::new();
+    let mut cmds = Vec::new();
+    let hover = st.surface.hover;
+    let focus = st.surface.focused();
+    let snap = app.shared.snapshot();
+    let update = app.update.lock().unwrap().clone();
+    let cfg = app.cfg.clone();
+    let hotkey_errors = app.hotkey_errors.clone();
+    let page = st.page;
+    let scroll = st.scroll;
+    let capturing = st.capturing_key;
+    let message = st.message.clone();
+    let autostart = st.autostart;
+    let editor_open = st.editor.is_some();
+    let mut editor_rects = None;
+    let content_h;
+    {
+        let c = st.surface.canvas.as_mut().unwrap();
+        c.begin(BG);
+        let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover };
+        // Navigation
+        x.c.fill(R::new(0.0, 0.0, NAV_W, H), 0.0, 0x111419);
+        x.c.logo(28.0, 32.0, 22.0);
+        x.c.text("Glance", R::new(46.0, 16.0, 120.0, 32.0), Font::Title, TEXT, Align::Left);
+        for (i, name) in PAGES.iter().enumerate() {
+            let r = R::new(10.0, 68.0 + i as f32 * 40.0, NAV_W - 20.0, 34.0);
+            let id = x.id(Cmd::Page(i));
+            if i == page { x.c.fill(r, 8.0, CARD_HOVER); x.c.fill(R::new(r.x, r.y + 9.0, 3.0, 16.0), 1.5, MINT); } else if x.hot(id) { x.c.fill(r, 8.0, CARD); }
+            x.c.text(name, R::new(r.x + 14.0, r.y, r.w - 20.0, r.h), Font::Label, if i == page { TEXT } else { MUTED }, Align::Left);
+            if i == PAGE_ABOUT && matches!(update, UpdateState::Available(_)) { x.c.circle(r.right() - 14.0, r.cy(), 3.5, MINT, 0.0, true); }
+            x.hits.push(Hit { id, r, tip: String::new(), focusable: true });
+        }
+        let vx = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        x.c.text(&vx, R::new(24.0, H - 40.0, NAV_W - 30.0, 24.0), Font::Small, MUTED, Align::Left);
+
+        // Content
+        let cx = NAV_W + 28.0;
+        let cw = W - NAV_W - 56.0;
+        let clip = R::new(NAV_W, 0.0, W - NAV_W, H);
+        x.c.push_clip(clip);
+        let mut y = 22.0 - scroll;
+        let start = y;
+        match page {
+            PAGE_GENERAL => {
+                x.heading(cx, y, "General"); y += 44.0;
+                x.label(cx, y, cw - 60.0, "Start Glance when I sign in", "Runs with administrator rights so temperatures can be read, without a UAC prompt");
+                match autostart {
+                    Some(on) => x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::Autostart, ""),
+                    None => { x.c.text("Not installed", R::new(cx + cw - 120.0, y, 120.0, ROW), Font::Small, MUTED, Align::Right); }
+                }
+                y += ROW + 8.0; x.divider(cx, y, cw); y += 8.0;
+                for (capture, title, hk) in [(false, "Open panel", cfg.panel_hotkey), (true, "Capture region", cfg.capture_hotkey)] {
+                    let failed = hotkey_errors.iter().any(|e| e.starts_with(&hk.text()));
+                    let sub = if capturing == Some(capture) { "Press the new shortcut, Esc to cancel" } else if failed { "Unavailable: used by Windows or another app" } else { "" };
+                    x.label(cx, y, cw - 260.0, title, sub);
+                    let key_r = R::new(cx + cw - 250.0, y + 9.0, 150.0, 30.0);
+                    x.c.fill(key_r, 7.0, CARD);
+                    let ktxt = if capturing == Some(capture) { "…".to_string() } else { hk.text() };
+                    x.c.text(&ktxt, key_r, Font::Label, if failed { ORANGE } else { TEXT }, Align::Center);
+                    x.button(R::new(cx + cw - 90.0, y + 9.0, 90.0, 30.0), "Change", Cmd::ChangeHotkey(capture), false, "");
+                    y += ROW;
+                }
+                if hotkey_errors.iter().any(|e| e.starts_with("Print Screen")) {
+                    x.label(cx, y, cw - 140.0, "Print Screen opens Snipping Tool", "Let Glance use the key (turns off the Windows option for this user)");
+                    x.button(R::new(cx + cw - 120.0, y + 9.0, 120.0, 30.0), "Use for Glance", Cmd::FixPrintScreen, true, "");
+                    y += ROW;
+                }
+                y += 8.0; x.divider(cx, y, cw); y += 8.0;
+                let dir = cfg.save_dir().to_string_lossy().into_owned();
+                x.label(cx, y, cw - 110.0, "Save captures to", &crate::config::short(&dir, 60));
+                x.button(R::new(cx + cw - 90.0, y + 9.0, 90.0, 30.0), "Change", Cmd::PickSaveDir, false, "");
+                y += ROW;
+                x.label(cx, y, 200.0, "Default pen color", "");
+                for (i, (col, name)) in PEN_COLORS.iter().enumerate() {
+                    let r = R::new(cx + cw - (PEN_COLORS.len() - i) as f32 * 34.0 + 6.0, y + 12.0, 24.0, 24.0);
+                    let id = x.id(Cmd::Pen(*col));
+                    x.c.circle(r.cx(), r.cy(), 10.0, *col, 0.0, true);
+                    if *col == 0x111111 { x.c.circle(r.cx(), r.cy(), 10.0, 0x4A515C, 1.0, false); }
+                    if cfg.pen_color == *col { x.c.circle(r.cx(), r.cy(), 13.5, TEXT, 1.5, false); } else if x.hot(id) { x.c.circle(r.cx(), r.cy(), 13.5, MUTED, 1.0, false); }
+                    x.hits.push(Hit { id, r, tip: (*name).into(), focusable: true });
+                }
+                y += ROW;
+                x.label(cx, y, cw - 60.0, "Hide the bar when an app is full screen", "Games, videos and presentations");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.hide_on_fullscreen, Cmd::FullscreenHide, "");
+                y += ROW + 8.0; x.divider(cx, y, cw); y += 8.0;
+                let admin = crate::elevate::is_elevated();
+                x.label(cx, y, cw, "Administrator rights", if admin { "Yes: CPU temperature and every battery driver are available" } else { "No: start Glance from the Start menu after installing to enable CPU temperature" });
+                y += ROW;
+            }
+            PAGE_PANEL => {
+                x.heading(cx, y, "Panel & bar"); y += 44.0;
+                x.label(cx, y, cw - 60.0, "Show compact bar", "Small always-on-top strip; drag it next to the taskbar or a screen edge");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.bar_visible, Cmd::ToggleBar, "");
+                y += ROW;
+                x.label(cx, y, cw - 60.0, "Pin panel on top", "Keep the panel open when clicking elsewhere");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.pinned, Cmd::TogglePin, "");
+                y += ROW + 12.0;
+                x.c.text("Metrics", R::new(cx, y, 200.0, 24.0), Font::Small, MUTED, Align::Left);
+                x.c.text("Panel", R::new(cx + cw - 196.0, y, 50.0, 24.0), Font::Small, MUTED, Align::Center);
+                x.c.text("Bar", R::new(cx + cw - 140.0, y, 50.0, 24.0), Font::Small, MUTED, Align::Center);
+                y += 26.0;
+                let n = cfg.metrics.len();
+                for (i, m) in cfg.metrics.iter().enumerate() {
+                    let card = R::new(cx, y, cw, 44.0);
+                    x.c.fill(card, 9.0, CARD);
+                    let item = views::metric_item(m.kind, &snap);
+                    x.c.icon(item.icon, cx + 24.0, card.cy(), 20.0, TEXT);
+                    x.c.text(m.kind.label(), R::new(cx + 46.0, y, 200.0, 44.0), Font::Label, TEXT, Align::Left);
+                    x.c.text(&item.value, R::new(cx + 230.0, y, 100.0, 44.0), Font::Label, MUTED, Align::Left);
+                    x.check(cx + cw - 180.0, card.cy(), m.panel, Cmd::MetricPanel(i), "Show in panel");
+                    x.check(cx + cw - 124.0, card.cy(), m.bar, Cmd::MetricBar(i), "Show in bar");
+                    x.icon_button(R::new(cx + cw - 72.0, y + 7.0, 30.0, 30.0), Icon::Up, Cmd::MetricMove(i, true), "Move up", i > 0);
+                    x.icon_button(R::new(cx + cw - 38.0, y + 7.0, 30.0, 30.0), Icon::Down, Cmd::MetricMove(i, false), "Move down", i + 1 < n);
+                    y += 50.0;
+                }
+                if !crate::elevate::is_elevated() || snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) {
+                    y += 6.0;
+                    let why = if snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) { "CPU temperature needs the PawnIO sensor driver. Reinstall Glance and keep \"Install sensor driver\" checked." } else { "CPU temperature needs administrator rights." };
+                    x.c.text(why, R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
+                    y += 24.0;
+                }
+            }
+            PAGE_DEVICES => {
+                x.heading(cx, y, "Devices"); y += 44.0;
+                x.label(cx, y, cw - 160.0, "Wireless device batteries", "Read with the BatteryHub drivers every minute");
+                x.button(R::new(cx + cw - 100.0, y + 9.0, 100.0, 30.0), "Scan now", Cmd::Rescan, false, "");
+                y += ROW;
+                x.label(cx, y, cw - 60.0, "Show new devices automatically", "");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.show_new_devices, Cmd::NewDevices, "");
+                y += ROW + 8.0;
+                if cfg.devices.is_empty() {
+                    let t = if snap.battery_ready { "No wireless devices found yet. Turn a device on, then press Scan now." } else { "Looking for wireless devices…" };
+                    x.c.text(t, R::new(cx, y, cw, 30.0), Font::Label, MUTED, Align::Left);
+                    y += 34.0;
+                } else {
+                    let cols = [("Panel", cw - 300.0), ("Bar", cw - 252.0), ("Alert below", cw - 196.0), ("Tray", cw - 108.0)];
+                    for (t, off) in cols { x.c.text(t, R::new(cx + off - 14.0, y, 76.0, 20.0), Font::Small, MUTED, if t == "Alert below" { Align::Center } else { Align::Left }); }
+                    y += 22.0;
+                    let n = cfg.devices.len();
+                    for (i, d) in cfg.devices.iter().enumerate() {
+                        let card = R::new(cx, y, cw, 52.0);
+                        x.c.fill(card, 9.0, CARD);
+                        let live = snap.devices.iter().find(|s| s.key == d.key);
+                        x.c.icon(Icon::for_kind(&d.kind), cx + 24.0, card.cy(), 20.0, TEXT);
+                        let name = if d.name.is_empty() { d.key.clone() } else { d.name.clone() };
+                        let sub = match live {
+                            Some(v) => { let it = views::device_item(v, d.threshold); format!("{}{}", it.value, if v.stale { " · last read" } else if v.charging { " · charging" } else { "" }) }
+                            None => "Not seen recently".into(),
+                        };
+                        x.c.text(&crate::config::short(&name, 26), R::new(cx + 46.0, y + 6.0, cw - 360.0, 22.0), Font::Label, TEXT, Align::Left);
+                        x.c.text(&sub, R::new(cx + 46.0, y + 26.0, cw - 360.0, 18.0), Font::Small, MUTED, Align::Left);
+                        x.check(cx + cw - 300.0, card.cy(), d.panel, Cmd::DevPanel(i), "Show in panel");
+                        x.check(cx + cw - 252.0, card.cy(), d.bar, Cmd::DevBar(i), "Show in bar");
+                        // Threshold stepper
+                        let sx = cx + cw - 216.0;
+                        x.icon_button(R::new(sx, y + 12.0, 26.0, 28.0), Icon::Down, Cmd::DevThreshold(i, -5), "Lower threshold", d.threshold > 0);
+                        let t = if d.threshold == 0 { "Off".to_string() } else { format!("{}%", d.threshold) };
+                        x.c.text(&t, R::new(sx + 26.0, y, 44.0, 52.0), Font::Label, if d.threshold == 0 { MUTED } else { TEXT }, Align::Center);
+                        x.icon_button(R::new(sx + 70.0, y + 12.0, 26.0, 28.0), Icon::Up, Cmd::DevThreshold(i, 5), "Raise threshold", d.threshold < 90);
+                        let is_tray = cfg.tray_device.as_deref() == Some(d.key.as_str());
+                        let id = x.id(Cmd::DevTray(i));
+                        let rr = R::new(cx + cw - 108.0, card.cy() - 9.0, 18.0, 18.0);
+                        x.c.circle(rr.cx(), rr.cy(), 8.5, if is_tray { MINT } else if x.hot(id) { MUTED } else { 0x4A515C }, 1.5, false);
+                        if is_tray { x.c.circle(rr.cx(), rr.cy(), 4.5, MINT, 0.0, true); }
+                        x.hits.push(Hit { id, r: rr.inset(-6.0), tip: "Show this percentage in the tray".into(), focusable: true });
+                        x.icon_button(R::new(cx + cw - 80.0, y + 11.0, 26.0, 30.0), Icon::Up, Cmd::DevMove(i, true), "Move up", i > 0);
+                        x.icon_button(R::new(cx + cw - 54.0, y + 11.0, 26.0, 30.0), Icon::Down, Cmd::DevMove(i, false), "Move down", i + 1 < n);
+                        x.icon_button(R::new(cx + cw - 28.0, y + 11.0, 26.0, 30.0), Icon::Trash, Cmd::DevForget(i), "Forget device", true);
+                        y += 58.0;
+                    }
+                }
+            }
+            PAGE_ACTIONS => {
+                x.heading(cx, y, "Actions"); y += 44.0;
+                x.c.text("Buttons in the bottom row of the panel. Text and image snippets copy to the clipboard when clicked.", R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
+                y += 30.0;
+                let adds: [(u8, Icon, &str); 8] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play / pause"), (6, Icon::Next, "Next track"), (7, Icon::Capture, "Capture")];
+                let bw = (cw - 7.0 * 8.0) / 8.0;
+                for (i, (k, icon, name)) in adds.iter().enumerate() {
+                    let r = R::new(cx + i as f32 * (bw + 8.0), y, bw, 52.0);
+                    let id = x.id(Cmd::Add(*k));
+                    x.c.fill(r, 9.0, if x.hot(id) { CARD_HOVER } else { CARD });
+                    x.c.icon(*icon, r.cx(), r.y + 19.0, 18.0, TEXT);
+                    x.c.icon(Icon::Plus, r.right() - 10.0, r.y + 10.0, 10.0, MINT);
+                    x.c.text(name, R::new(r.x + 2.0, r.y + 32.0, r.w - 4.0, 16.0), Font::Tiny, MUTED, Align::Center);
+                    x.hits.push(Hit { id, r, tip: format!("Add {name}"), focusable: true });
+                }
+                y += 64.0;
+                if editor_open {
+                    let card = R::new(cx, y, cw, 200.0);
+                    x.c.fill(card, 10.0, CARD);
+                    x.c.stroke(card, 10.0, MINT, 1.0);
+                    x.c.text("Label (optional)", R::new(cx + 14.0, y + 8.0, 200.0, 20.0), Font::Small, MUTED, Align::Left);
+                    let lr = R::new(cx + 14.0, y + 30.0, cw - 28.0, 26.0);
+                    x.c.text("Text to copy", R::new(cx + 14.0, y + 62.0, 200.0, 20.0), Font::Small, MUTED, Align::Left);
+                    let tr = R::new(cx + 14.0, y + 84.0, cw - 28.0, 70.0);
+                    x.c.fill(lr.inset(-1.0), 4.0, 0x0E1014);
+                    x.c.fill(tr.inset(-1.0), 4.0, 0x0E1014);
+                    editor_rects = Some((lr.inset(3.0), tr.inset(3.0)));
+                    x.button(R::new(cx + cw - 196.0, y + 162.0, 86.0, 30.0), "Cancel", Cmd::EditorCancel, false, "");
+                    x.button(R::new(cx + cw - 100.0, y + 162.0, 86.0, 30.0), "Save", Cmd::EditorSave, true, "");
+                    y += 212.0;
+                }
+                let n = cfg.actions.len();
+                for (i, a) in cfg.actions.iter().enumerate() {
+                    let card = R::new(cx, y, cw, 50.0);
+                    x.c.fill(card, 9.0, CARD);
+                    let (icon, sub) = match a {
+                        Action::App { path, .. } => (Icon::Apps, path.clone()),
+                        Action::Folder { path, .. } => (Icon::Folder, if path.is_empty() { "No folder chosen".into() } else { path.clone() }),
+                        Action::Mute => (Icon::Mute, "Toggle sound on the default output".into()),
+                        Action::PlayPause => (Icon::PlayPause, "Media key".into()),
+                        Action::NextTrack => (Icon::Next, "Media key".into()),
+                        Action::Capture => (Icon::Capture, format!("Same as {}", cfg.capture_hotkey.text())),
+                        Action::Text { text, .. } => (Icon::Text, crate::config::short(text, 70)),
+                        Action::Image { path, .. } => (Icon::Image, path.clone()),
+                    };
+                    x.c.icon(icon, cx + 24.0, card.cy(), 19.0, TEXT);
+                    x.c.text(&a.title(), R::new(cx + 46.0, y + 5.0, cw - 200.0, 22.0), Font::Label, TEXT, Align::Left);
+                    x.c.text(&crate::config::short(&sub, 64), R::new(cx + 46.0, y + 25.0, cw - 200.0, 18.0), Font::Small, MUTED, Align::Left);
+                    let editable = matches!(a, Action::App { .. } | Action::Folder { .. } | Action::Text { .. } | Action::Image { .. });
+                    if editable { x.button(R::new(cx + cw - 160.0, y + 10.0, 60.0, 30.0), "Edit", Cmd::ActEdit(i), false, ""); }
+                    x.icon_button(R::new(cx + cw - 94.0, y + 10.0, 28.0, 30.0), Icon::Up, Cmd::ActMove(i, true), "Move left", i > 0);
+                    x.icon_button(R::new(cx + cw - 64.0, y + 10.0, 28.0, 30.0), Icon::Down, Cmd::ActMove(i, false), "Move right", i + 1 < n);
+                    x.icon_button(R::new(cx + cw - 32.0, y + 10.0, 28.0, 30.0), Icon::Trash, Cmd::ActRemove(i), "Remove", true);
+                    y += 56.0;
+                }
+            }
+            _ => {
+                x.heading(cx, y, "About & updates"); y += 44.0;
+                x.c.logo(cx + 22.0, y + 26.0, 40.0);
+                x.c.text("Glance", R::new(cx + 56.0, y + 2.0, 300.0, 28.0), Font::Title, TEXT, Align::Left);
+                x.c.text(&format!("Version {}", env!("CARGO_PKG_VERSION")), R::new(cx + 56.0, y + 28.0, 300.0, 20.0), Font::Small, MUTED, Align::Left);
+                y += 70.0;
+                let (title, sub): (String, String) = match &update {
+                    UpdateState::Idle => ("Updates".into(), "Check GitHub for a newer version".into()),
+                    UpdateState::Checking => ("Checking for updates…".into(), String::new()),
+                    UpdateState::UpToDate => ("Glance is up to date".into(), String::new()),
+                    UpdateState::Available(r) => (format!("Glance {} is available", r.version), "Downloads the installer and restarts Glance. Settings are kept.".into()),
+                    UpdateState::Downloading(d, t) => ("Downloading update…".into(), match t { Some(t) if *t > 0 => format!("{}% of {:.1} MB", d * 100 / t, *t as f64 / 1e6), _ => format!("{:.1} MB", *d as f64 / 1e6) }),
+                    UpdateState::Installing => ("Installing…".into(), "Glance restarts when the installer finishes".into()),
+                    UpdateState::Error(e) => ("Update check failed".into(), crate::config::short(e, 70)),
+                };
+                x.label(cx, y, cw - 170.0, &title, &sub);
+                match &update {
+                    UpdateState::Available(_) => x.button(R::new(cx + cw - 150.0, y + 9.0, 150.0, 30.0), "Update now", Cmd::InstallUpdate, true, ""),
+                    UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Installing => {}
+                    _ => x.button(R::new(cx + cw - 150.0, y + 9.0, 150.0, 30.0), "Check for updates", Cmd::CheckUpdates, false, ""),
+                }
+                if let UpdateState::Downloading(d, Some(t)) = &update {
+                    let r = R::new(cx, y + ROW + 2.0, cw, 4.0);
+                    x.c.fill(r, 2.0, CARD_HOVER);
+                    x.c.fill(R::new(r.x, r.y, r.w * (*d as f32 / (*t).max(1) as f32).min(1.0), 4.0), 2.0, MINT);
+                }
+                y += ROW + 12.0;
+                x.label(cx, y, cw - 60.0, "Check for updates automatically", "Once a day, from GitHub Releases");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.auto_update_check, Cmd::AutoUpdate, "");
+                y += ROW + 8.0; x.divider(cx, y, cw); y += 14.0;
+                x.button(R::new(cx, y, 150.0, 30.0), "GitHub page", Cmd::OpenUrl(format!("https://github.com/{}", glance_update::REPO)), false, "");
+                x.button(R::new(cx + 160.0, y, 150.0, 30.0), "Open log folder", Cmd::OpenLogs, false, "");
+                y += 48.0;
+                for l in ["Free and open source, GPL-3.0.", "Battery drivers: BatteryHub by krisgfx (GPL-3.0).", "CPU temperature: PawnIO driver by namazso."] {
+                    x.c.text(l, R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
+                    y += 20.0;
+                }
+            }
+        }
+        content_h = y - start + 30.0;
+        x.c.pop_clip();
+        if let Some((m, warn)) = &message {
+            let r = R::new(NAV_W + 20.0, H - 50.0, W - NAV_W - 40.0, 36.0);
+            x.c.fill(r, 8.0, 0x23282F);
+            x.c.stroke(r, 8.0, if *warn { ORANGE } else { MINT }, 1.0);
+            x.c.text(m, r.inset(10.0), Font::Small, TEXT, Align::Left);
+        }
+        if let Some(i) = focus_index(x.hits, focus) { let r = x.hits[i].r; x.c.stroke(r.inset(-2.0), 9.0, MINT, 1.5); }
+        let ok = x.c.end();
+        if !ok { st.surface.canvas = None; }
+    }
+    st.surface.hits = hits;
+    st.surface.keep_focus(focus);
+    st.cmds = cmds;
+    st.content_h = content_h;
+    if let Some((l, t)) = editor_rects { st.place_editor(l, t); }
+    unsafe { let _ = EndPaint(hwnd, &ps); }
+}
+
+fn focus_index(hits: &[Hit], focus: Id) -> Option<usize> { if focus == Id::None { None } else { hits.iter().position(|h| h.id == focus) } }
+
+// ---------------------------------------------------------------- input
+
+pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let st = app.settings.as_mut()?;
+    if hwnd != st.surface.hwnd { return None; } // EDIT children: default handling
+    match msg {
+        WM_PAINT => { paint(app); Some(LRESULT(0)) }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_SIZE => { st.surface.resize_canvas(); None }
+        WM_DPICHANGED => {
+            st.surface.canvas = None;
+            let r = unsafe { &*(lp.0 as *const RECT) };
+            unsafe { let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+            st.close_editor();
+            win::invalidate(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_CTLCOLOREDIT => unsafe {
+            let dc = HDC(wp.0 as _);
+            SetTextColor(dc, COLORREF(0x00F6F3F1));
+            SetBkColor(dc, COLORREF(0x00140F0E));
+            static mut BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
+            #[allow(static_mut_refs)]
+            { if BRUSH.is_invalid() { BRUSH = CreateSolidBrush(COLORREF(0x00140F0E)); } Some(LRESULT(BRUSH.0 as isize)) }
+        },
+        WM_MOUSEMOVE => {
+            if !st.surface.tracking { win::track_leave(hwnd); st.surface.tracking = true; }
+            let (x, y) = win::lparam_xy(lp);
+            let id = st.surface.id_at(x, y);
+            if id != st.surface.hover { st.surface.hover = id; win::invalidate(hwnd); }
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => { st.surface.tracking = false; st.surface.hover = Id::None; win::invalidate(hwnd); Some(LRESULT(0)) }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let max = (st.content_h - H + 10.0).max(0.0);
+            st.scroll = (st.scroll - delta / 120.0 * 48.0).clamp(0.0, max);
+            win::invalidate(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = win::lparam_xy(lp);
+            st.surface.pressed = st.surface.id_at(x, y);
+            unsafe { let _ = SetFocus(Some(hwnd)); }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = win::lparam_xy(lp);
+            let id = st.surface.id_at(x, y);
+            if id == st.surface.pressed {
+                if let Id::S(n) = id { if let Some(cmd) = st.cmds.get(n as usize).cloned() { run(app, cmd); } }
+            }
+            if let Some(st) = app.settings.as_mut() { st.surface.pressed = Id::None; }
+            Some(LRESULT(0))
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wp.0 as u32;
+            if let Some(capture) = st.capturing_key {
+                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                // Print Screen only produces key-up messages.
+                if !(down || vk == VK_SNAPSHOT.0 as u32) { return Some(LRESULT(0)); }
+                if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU].iter().any(|k| k.0 as u32 == vk) { return Some(LRESULT(0)); }
+                st.capturing_key = None;
+                if vk == VK_ESCAPE.0 as u32 { app.register_hotkeys(); win::invalidate(hwnd); return Some(LRESULT(0)); }
+                let key = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+                let mut mods = 0;
+                if key(VK_CONTROL) { mods |= MOD_CONTROL; }
+                if key(VK_SHIFT) { mods |= MOD_SHIFT; }
+                if key(VK_MENU) { mods |= MOD_ALT; }
+                if key(VK_LWIN) || key(VK_RWIN) { mods |= MOD_WIN; }
+                let hk = Hotkey { mods, vk };
+                let plain_ok = vk == VK_SNAPSHOT.0 as u32 || (0x70..=0x87).contains(&vk);
+                let msg = if mods == 0 && !plain_ok {
+                    app.register_hotkeys();
+                    Some(("Use Ctrl, Shift, Alt or Win with that key".to_string(), true))
+                } else {
+                    match app.try_hotkey(capture, hk) { Ok(()) => Some((format!("Shortcut set to {}", hk.text()), false)), Err(e) => Some((e, true)) }
+                };
+                if let Some(st) = app.settings.as_mut() { st.message = msg; }
+                app.refresh(false);
+                win::invalidate(hwnd);
+                return Some(LRESULT(0));
+            }
+            if msg == WM_KEYDOWN {
+                if vk == VK_ESCAPE.0 as u32 { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+                if vk == VK_TAB.0 as u32 { let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0; st.surface.move_focus(back); win::invalidate(hwnd); }
+                if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
+                    if let Id::S(n) = st.surface.focused() { if let Some(cmd) = st.cmds.get(n as usize).cloned() { run(app, cmd); } }
+                }
+            }
+            Some(LRESULT(0))
+        }
+        WM_CLOSE => {
+            st.close_editor();
+            st.message = None;
+            st.capturing_key = None;
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            app.register_hotkeys();
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+fn swap<T>(v: &mut [T], i: usize, up: bool) {
+    if up && i > 0 { v.swap(i, i - 1); } else if !up && i + 1 < v.len() { v.swap(i, i + 1); }
+}
+
+fn pick(folder: bool, filter: &[(&str, &str)], title: &str) -> Option<String> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut opts = dlg.GetOptions().ok()?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if folder { opts |= FOS_PICKFOLDERS; }
+        let _ = dlg.SetOptions(opts);
+        let t = win::wide(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        let specs_w: Vec<(Vec<u16>, Vec<u16>)> = filter.iter().map(|(n, p)| (win::wide(n), win::wide(p))).collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = specs_w.iter().map(|(n, p)| COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) }).collect();
+        if !specs.is_empty() { let _ = dlg.SetFileTypes(&specs); }
+        let owner = with_app(|a| a.settings.as_ref().map(|s| s.surface.hwnd)).flatten();
+        dlg.Show(owner).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+/// Copies an image into %APPDATA%\Glance\snippets so the snippet survives the original moving.
+fn store_image(src: &str) -> Result<String, String> {
+    crate::imageio::load_bgra(src)?;
+    let dir = crate::config::Config::dir().join("snippets");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ext = std::path::Path::new(src).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
+    let dst = dir.join(format!("snippet-{}.{ext}", crate::state::now_unix()));
+    std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    Ok(dst.to_string_lossy().into_owned())
+}
+
+const APP_FILTER: [(&str, &str); 2] = [("Apps and shortcuts", "*.exe;*.lnk;*.bat;*.cmd;*.url"), ("All files", "*.*")];
+const IMG_FILTER: [(&str, &str); 1] = [("Images", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp")];
+
+fn run(app: &mut App, cmd: Cmd) {
+    let hwnd = match app.settings.as_ref() { Some(s) => s.surface.hwnd, None => return };
+    let mut changed = true;
+    let mut message: Option<(String, bool)> = None;
+    match cmd {
+        Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); } s.page = p; s.scroll = 0.0; s.message = None; } changed = false; }
+        Cmd::Autostart => {
+            let cur = app.settings.as_ref().and_then(|s| s.autostart).unwrap_or(false);
+            if crate::elevate::set_autostart(!cur) {
+                if let Some(s) = app.settings.as_mut() { s.autostart = Some(!cur); }
+            } else {
+                message = Some(("Could not change the sign-in task. Run Glance as administrator.".into(), true));
+            }
+            changed = false;
+        }
+        Cmd::ChangeHotkey(capture) => {
+            unsafe { let _ = UnregisterHotKey(Some(app.main), 1); let _ = UnregisterHotKey(Some(app.main), 2); }
+            if let Some(s) = app.settings.as_mut() { s.capturing_key = Some(capture); s.message = None; }
+            unsafe { let _ = SetFocus(Some(hwnd)); }
+            changed = false;
+        }
+        Cmd::FixPrintScreen => {
+            let ok = set_print_screen_for_glance();
+            app.register_hotkeys();
+            message = Some(if ok && !app.hotkey_errors.iter().any(|e| e.starts_with("Print Screen")) {
+                ("Print Screen now opens Glance capture".into(), false)
+            } else if ok {
+                ("Windows option turned off. Sign out and back in if Print Screen still opens Snipping Tool.".into(), true)
+            } else {
+                ("Could not change the Windows option".into(), true)
+            });
+        }
+        Cmd::PickSaveDir => {
+            app.defer(|| {
+                if let Some(p) = pick(true, &[], "Save captures to") {
+                    with_app(|a| { a.cfg.save_dir = Some(p.into()); a.cfg.save(); if let Some(s) = a.settings.as_ref() { win::invalidate(s.surface.hwnd); } });
+                }
+            });
+            changed = false;
+        }
+        Cmd::Pen(c) => app.cfg.pen_color = c,
+        Cmd::FullscreenHide => app.cfg.hide_on_fullscreen = !app.cfg.hide_on_fullscreen,
+        Cmd::MetricPanel(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.panel = !m.panel; } }
+        Cmd::MetricBar(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.bar = !m.bar; } }
+        Cmd::MetricMove(i, up) => swap(&mut app.cfg.metrics, i, up),
+        Cmd::ToggleBar => { let on = !app.cfg.bar_visible; app.show_bar(on); }
+        Cmd::TogglePin => app.cfg.pinned = !app.cfg.pinned,
+        Cmd::DevPanel(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.panel = !d.panel; } }
+        Cmd::DevBar(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.bar = !d.bar; } }
+        Cmd::DevThreshold(i, delta) => {
+            if let Some(d) = app.cfg.devices.get_mut(i) {
+                d.threshold = (d.threshold as i32 + delta).clamp(0, 90) as u8;
+                let key = d.key.clone();
+                app.cfg.alerts_fired.retain(|k| k != &key);
+            }
+        }
+        Cmd::DevTray(i) => {
+            let key = app.cfg.devices.get(i).map(|d| d.key.clone());
+            app.cfg.tray_device = if app.cfg.tray_device == key { None } else { key };
+        }
+        Cmd::DevMove(i, up) => swap(&mut app.cfg.devices, i, up),
+        Cmd::DevForget(i) => {
+            if i < app.cfg.devices.len() {
+                let d = app.cfg.devices.remove(i);
+                if app.cfg.tray_device.as_deref() == Some(d.key.as_str()) { app.cfg.tray_device = None; }
+                app.shared.snap.lock().unwrap().devices.retain(|v| v.key != d.key || !v.stale);
+            }
+        }
+        Cmd::NewDevices => app.cfg.show_new_devices = !app.cfg.show_new_devices,
+        Cmd::Rescan => { app.shared.refresh_battery(); message = Some(("Scanning…".into(), false)); changed = false; }
+        Cmd::ActMove(i, up) => swap(&mut app.cfg.actions, i, up),
+        Cmd::ActRemove(i) => { if i < app.cfg.actions.len() { app.cfg.actions.remove(i); } }
+        Cmd::ActEdit(i) => {
+            match app.cfg.actions.get(i).cloned() {
+                Some(Action::Text { text, label }) => { if let Some(s) = app.settings.as_mut() { s.open_editor(Some(i), &label, &text); } }
+                Some(Action::App { .. }) => app.defer(move || { if let Some(p) = pick(false, &APP_FILTER, "Choose an app") { with_app(|a| { if let Some(Action::App { path, .. }) = a.cfg.actions.get_mut(i) { *path = p; } after_change(a); }); } }),
+                Some(Action::Folder { .. }) => app.defer(move || { if let Some(p) = pick(true, &[], "Choose a folder") { with_app(|a| { if let Some(Action::Folder { path, .. }) = a.cfg.actions.get_mut(i) { *path = p; } after_change(a); }); } }),
+                Some(Action::Image { .. }) => app.defer(move || {
+                    if let Some(p) = pick(false, &IMG_FILTER, "Choose an image") {
+                        let r = store_image(&p);
+                        with_app(|a| { match r { Ok(stored) => if let Some(Action::Image { path, .. }) = a.cfg.actions.get_mut(i) { *path = stored; }, Err(e) => set_message(a, e, true) } after_change(a); });
+                    }
+                }),
+                _ => {}
+            }
+            changed = false;
+        }
+        Cmd::Add(k) => {
+            changed = false;
+            match k {
+                0 => app.defer(|| { if let Some(p) = pick(false, &APP_FILTER, "Choose an app") { with_app(|a| { a.cfg.actions.push(Action::App { path: p, label: String::new() }); after_change(a); }); } }),
+                1 => app.defer(|| { if let Some(p) = pick(true, &[], "Choose a folder") { with_app(|a| { a.cfg.actions.push(Action::Folder { path: p, label: String::new() }); after_change(a); }); } }),
+                2 => { if let Some(s) = app.settings.as_mut() { s.open_editor(None, "", ""); } }
+                3 => app.defer(|| {
+                    if let Some(p) = pick(false, &IMG_FILTER, "Choose an image") {
+                        let r = store_image(&p);
+                        with_app(|a| { match r { Ok(stored) => a.cfg.actions.push(Action::Image { path: stored, label: String::new() }), Err(e) => set_message(a, e, true) } after_change(a); });
+                    }
+                }),
+                4 => { app.cfg.actions.push(Action::Mute); changed = true; }
+                5 => { app.cfg.actions.push(Action::PlayPause); changed = true; }
+                6 => { app.cfg.actions.push(Action::NextTrack); changed = true; }
+                _ => { app.cfg.actions.push(Action::Capture); changed = true; }
+            }
+        }
+        Cmd::EditorSave => {
+            if let Some(s) = app.settings.as_mut() {
+                if let Some(e) = &s.editor {
+                    let label = edit_text(e.label).trim().to_string();
+                    let text = edit_text(e.text);
+                    let index = e.index;
+                    if text.trim().is_empty() {
+                        s.message = Some(("Type the text to copy first".into(), true));
+                        win::invalidate(hwnd);
+                        return;
+                    }
+                    s.close_editor();
+                    let a = Action::Text { text, label };
+                    match index { Some(i) if i < app.cfg.actions.len() => app.cfg.actions[i] = a, _ => app.cfg.actions.push(a) }
+                }
+            }
+        }
+        Cmd::EditorCancel => { if let Some(s) = app.settings.as_mut() { s.close_editor(); } changed = false; }
+        Cmd::CheckUpdates => { app.check_updates(true); changed = false; }
+        Cmd::InstallUpdate => { app.install_update(); changed = false; }
+        Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
+        Cmd::OpenUrl(u) => { let _ = crate::actions::open(&u); changed = false; }
+        Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
+    }
+    if let Some(m) = message { set_message(app, m.0, m.1); }
+    if changed { after_change(app); }
+    win::invalidate(hwnd);
+}
+
+fn set_message(app: &mut App, m: String, warn: bool) {
+    if let Some(s) = app.settings.as_mut() { s.message = Some((m, warn)); win::invalidate(s.surface.hwnd); }
+}
+
+fn after_change(app: &mut App) {
+    app.cfg.normalize();
+    app.cfg.save();
+    app.update_demand();
+    app.refresh(true);
+    if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+}
+
+/// HKCU\Control Panel\Keyboard\PrintScreenKeyForSnippingEnabled = 0 for the signed-in user.
+fn set_print_screen_for_glance() -> bool {
+    use windows::Win32::System::Registry::*;
+    let v: u32 = 0;
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, w!(r"Control Panel\Keyboard"), w!("PrintScreenKeyForSnippingEnabled"), REG_DWORD.0, Some(&v as *const _ as _), 4).is_ok()
+    }
+}
+
+pub fn _unused(_: MetricKind) {}

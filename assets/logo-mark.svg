@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
+  <title>Glance</title>
+  <path fill="#F1F3F6" d="M64 32L192 32L224 64L224 80L192 80L176 64L80 64L64 80L64 176L80 192L176 192L192 176L192 160L224 160L224 192L192 224L64 224L32 192L32 64Z"/>
+  <rect x="128" y="112" width="96" height="32" fill="#72DDB5"/>
+</svg>

@@ -1,0 +1,1017 @@
+//! The UI thread: owns every window, the config, the tray icon and the hotkeys.
+use crate::config::{Action, Config, MetricKind};
+use crate::gfx::{self, Icon};
+use crate::state::Shared;
+use crate::tray::{Tray, TrayFace, WM_TRAY};
+use crate::ui::{Id, Surface};
+use crate::views::{self, ActionItem, Toast, ToastKind, View};
+use crate::{actions, alerts, win};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+pub const WM_APP_DATA: u32 = WM_APP + 2;
+pub const WM_APP_CAPTURE_DONE: u32 = WM_APP + 3;
+pub const WM_APP_UPDATE: u32 = WM_APP + 4;
+pub const WM_APP_SHOW: u32 = WM_APP + 5;
+
+const HK_PANEL: i32 = 1;
+const HK_CAPTURE: i32 = 2;
+
+const T_FULLSCREEN: usize = 1;
+const T_TIP: usize = 2;
+const T_TOAST: usize = 3;
+const T_FLASH: usize = 4;
+const T_UPDATE_CHECK: usize = 5;
+
+pub const MAIN_TITLE: &str = "Glance (main)";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(glance_update::Release),
+    Downloading(u64, Option<u64>),
+    Installing,
+    Error(String),
+}
+
+type Deferred = Box<dyn FnOnce()>;
+
+pub struct App {
+    pub main: HWND,
+    pub shared: Arc<Shared>,
+    pub cfg: Config,
+    pub panel: Surface,
+    pub bar: Surface,
+    pub toast: Surface,
+    pub tip: Surface,
+    pub settings: Option<crate::settings::Settings>,
+    pub tray: Tray,
+    pub view: View,
+    toast_data: Option<Toast>,
+    pending_toasts: Vec<Toast>,
+    tip_text: String,
+    tip_owner: (HWND, Id),
+    muted: bool,
+    flash: Option<usize>,
+    icons: HashMap<String, Option<HICON>>,
+    fullscreen_hidden: bool,
+    pub hotkey_errors: Vec<String>,
+    pub update: Arc<Mutex<UpdateState>>,
+    capturing: bool,
+    panel_before_capture: bool,
+    capture_result: Arc<Mutex<Option<Result<glance_capture::CaptureOutcome, String>>>>,
+    wm_taskbar_created: u32,
+    last_hide: Instant,
+    deferred: Vec<Deferred>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app if it is not already borrowed (re-entrant messages fall back to DefWindowProc).
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+fn run_deferred() {
+    loop {
+        let jobs = with_app(|a| std::mem::take(&mut a.deferred)).unwrap_or_default();
+        if jobs.is_empty() { break; }
+        for j in jobs { j(); }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = with_app(|a| a.handle(hwnd, msg, wp, lp)).flatten();
+    run_deferred();
+    match r {
+        Some(v) => v,
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+pub fn run(shared: Arc<Shared>) {
+    win::register_class(Some(wndproc));
+    let main = win::popup(MAIN_TITLE, WINDOW_EX_STYLE(0), None);
+    let panel = win::popup("Glance", WS_EX_TOPMOST, None);
+    let bar = win::popup("Glance bar", WS_EX_TOPMOST | WS_EX_NOACTIVATE, None);
+    let toast = win::popup("Glance notification", WS_EX_TOPMOST | WS_EX_NOACTIVATE, None);
+    let tip = win::popup("Glance tooltip", WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, None);
+    for h in [panel, bar, toast, tip] { win::style_dark(h, true); }
+    let cfg = Config::load();
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    unsafe { let _ = ChangeWindowMessageFilterEx(main, taskbar_created, MSGFLT_ALLOW, None); let _ = ChangeWindowMessageFilterEx(main, WM_APP_SHOW, MSGFLT_ALLOW, None); }
+    let app = App {
+        main,
+        shared: shared.clone(),
+        cfg,
+        panel: Surface::new(panel),
+        bar: Surface::new(bar),
+        toast: Surface::new(toast),
+        tip: Surface::new(tip),
+        settings: None,
+        tray: Tray::new(main),
+        view: View::default(),
+        toast_data: None,
+        pending_toasts: Vec::new(),
+        tip_text: String::new(),
+        tip_owner: (HWND::default(), Id::None),
+        muted: actions::is_muted(),
+        flash: None,
+        icons: HashMap::new(),
+        fullscreen_hidden: false,
+        hotkey_errors: Vec::new(),
+        update: Arc::new(Mutex::new(UpdateState::Idle)),
+        capturing: false,
+        panel_before_capture: false,
+        capture_result: Arc::new(Mutex::new(None)),
+        wm_taskbar_created: taskbar_created,
+        last_hide: Instant::now() - Duration::from_secs(5),
+        deferred: Vec::new(),
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    with_app(|a| a.start());
+    let main_raw = main.0 as isize;
+    crate::state::start(shared, move || unsafe {
+        let _ = PostMessageW(Some(HWND(main_raw as _)), WM_APP_DATA, WPARAM(0), LPARAM(0));
+    });
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if !crate::settings::pre_translate(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    with_app(|a| a.shutdown());
+    APP.with(|a| a.borrow_mut().take());
+}
+
+impl App {
+    fn start(&mut self) {
+        self.register_hotkeys();
+        self.refresh(true);
+        win::set_timer(self.main, T_FULLSCREEN, 1000);
+        if self.cfg.bar_visible { self.show_bar(true); }
+        // First update check a minute after start, then daily.
+        if self.cfg.auto_update_check { win::set_timer(self.main, T_UPDATE_CHECK, 60_000); }
+        if !crate::elevate::is_elevated() {
+            crate::log("running without administrator rights: CPU temperature unavailable");
+        }
+        if !self.hotkey_errors.is_empty() {
+            let line = self.hotkey_errors.join(", ");
+            self.push_toast(Toast { kind: ToastKind::Warning, title: "Shortcut unavailable".into(), line: format!("{line} · change it in Settings") });
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shared.stop();
+        self.cfg.save();
+        self.tray.remove();
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.main), HK_PANEL);
+            let _ = UnregisterHotKey(Some(self.main), HK_CAPTURE);
+        }
+        for (_, i) in self.icons.drain() { if let Some(i) = i { unsafe { let _ = DestroyIcon(i); } } }
+    }
+
+    pub fn defer(&mut self, f: impl FnOnce() + 'static) { self.deferred.push(Box::new(f)); }
+
+    // ------------------------------------------------------------ hotkeys
+
+    pub fn register_hotkeys(&mut self) {
+        self.hotkey_errors.clear();
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.main), HK_PANEL);
+            let _ = UnregisterHotKey(Some(self.main), HK_CAPTURE);
+            for (id, hk, what) in [(HK_PANEL, self.cfg.panel_hotkey, "Open panel"), (HK_CAPTURE, self.cfg.capture_hotkey, "Capture region")] {
+                if hk.vk == 0 { continue; }
+                let mods = HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT;
+                if RegisterHotKey(Some(self.main), id, mods, hk.vk).is_err() {
+                    crate::log(&format!("RegisterHotKey failed for {what} ({})", hk.text()));
+                    self.hotkey_errors.push(format!("{} ({what})", hk.text()));
+                }
+            }
+        }
+    }
+
+    /// Tries a new hotkey; keeps the old one if Windows refuses it.
+    pub fn try_hotkey(&mut self, capture: bool, hk: crate::config::Hotkey) -> Result<(), String> {
+        let old = if capture { self.cfg.capture_hotkey } else { self.cfg.panel_hotkey };
+        if capture { self.cfg.capture_hotkey = hk } else { self.cfg.panel_hotkey = hk }
+        self.register_hotkeys();
+        let failed = self.hotkey_errors.iter().any(|e| e.starts_with(&hk.text()));
+        if failed {
+            if capture { self.cfg.capture_hotkey = old } else { self.cfg.panel_hotkey = old }
+            self.register_hotkeys();
+            return Err(format!("{} is used by Windows or another app", hk.text()));
+        }
+        self.cfg.save();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ view
+
+    fn metric_mask(&self) -> u32 {
+        let panel_vis = win::is_visible(self.panel.hwnd);
+        let bar_vis = win::is_visible(self.bar.hwnd);
+        let mut m = 0;
+        for t in &self.cfg.metrics {
+            if (t.panel && panel_vis) || (t.bar && bar_vis) {
+                m |= match t.kind { MetricKind::Cpu => 1, MetricKind::Ram => 2, MetricKind::CpuTemp => 4, MetricKind::GpuTemp => 8 };
+            }
+        }
+        m
+    }
+
+    pub fn update_demand(&self) {
+        let mask = self.metric_mask();
+        self.shared.set_visible(mask != 0, mask);
+    }
+
+    fn app_icon(&mut self, path: &str) -> Option<HICON> {
+        if let Some(i) = self.icons.get(path) { return *i; }
+        let i = actions::file_icon(path);
+        self.icons.insert(path.to_string(), i);
+        i
+    }
+
+    /// Rebuilds the view from config + snapshot and repaints what is visible.
+    pub fn refresh(&mut self, layout: bool) {
+        let snap = self.shared.snapshot();
+        // Register devices seen for the first time, so Settings can list and order them.
+        let mut cfg_changed = false;
+        for d in &snap.devices {
+            if let Some(c) = self.cfg.devices.iter_mut().find(|c| c.key == d.key) {
+                if c.name != d.name && !d.name.is_empty() { c.name = d.name.clone(); cfg_changed = true; }
+            } else {
+                self.cfg.devices.push(crate::config::DeviceCfg { key: d.key.clone(), name: d.name.clone(), kind: d.kind.clone(), panel: self.cfg.show_new_devices, ..Default::default() });
+                cfg_changed = true;
+            }
+        }
+        let mut v = View { pinned: self.cfg.pinned, ..Default::default() };
+        for t in &self.cfg.metrics {
+            let item = views::metric_item(t.kind, &snap);
+            if t.panel { v.metrics.push(item.clone()); }
+            if t.bar { v.bar_metrics.push(item); }
+        }
+        for (d, panel, bar, threshold) in views::ordered_devices(&self.cfg, &snap) {
+            let item = views::device_item(d, threshold);
+            if panel { v.devices.push(item.clone()); }
+            if bar { v.bar_devices.push(item); }
+        }
+        if v.devices.is_empty() {
+            v.device_note = Some(if !snap.battery_ready { "Looking for wireless devices…".into() } else { "No wireless devices found".into() });
+        }
+        let actions_cfg = self.cfg.actions.clone();
+        for (i, a) in actions_cfg.iter().enumerate() {
+            let mut item = ActionItem { icon: Icon::Apps, hicon: None, tip: a.title(), active: false, flash: self.flash == Some(i), image: None };
+            match a {
+                Action::App { path, .. } => { item.hicon = self.app_icon(path); item.tip = format!("Open {}", a.title()); }
+                Action::Folder { path, .. } => {
+                    item.icon = Icon::Folder;
+                    item.tip = if path.is_empty() { "Open folder\nChoose a folder in Settings".into() } else { format!("Open {}\n{}", a.title(), path) };
+                }
+                Action::Mute => { item.icon = if self.muted { Icon::Mute } else { Icon::Volume }; item.active = self.muted; item.tip = if self.muted { "Unmute".into() } else { "Mute".into() }; }
+                Action::PlayPause => { item.icon = Icon::PlayPause; item.tip = "Play / pause".into(); }
+                Action::NextTrack => { item.icon = Icon::Next; item.tip = "Next track".into(); }
+                Action::Capture => { item.icon = Icon::Capture; item.tip = format!("Capture region\n{}", self.cfg.capture_hotkey.text()); }
+                Action::Text { text, .. } => { item.icon = Icon::Text; item.tip = format!("Copy text\n{}", crate::config::short(text, 60)); }
+                Action::Image { path, .. } => { item.icon = Icon::Image; item.image = Some(path.clone()); item.tip = format!("Copy image\n{}", a.title()); }
+            }
+            v.actions.push(item);
+        }
+        v.update_dot = matches!(*self.update.lock().unwrap(), UpdateState::Available(_));
+        let size_changed = layout || views::panel_size(&v) != views::panel_size(&self.view) || views::bar_width(&v) != views::bar_width(&self.view);
+        self.view = v;
+        if cfg_changed { self.cfg.save(); }
+        if size_changed {
+            if win::is_visible(self.panel.hwnd) { self.layout_panel(false); }
+            if win::is_visible(self.bar.hwnd) { self.layout_bar(); }
+        }
+        win::invalidate(self.panel.hwnd);
+        win::invalidate(self.bar.hwnd);
+        self.update_tray(&snap);
+        if let Some(s) = self.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+        self.refresh_tip_text();
+    }
+
+    fn update_tray(&mut self, snap: &crate::state::Snapshot) {
+        let mut tip = String::from("Glance");
+        for (d, _, _, _) in views::ordered_devices(&self.cfg, snap).iter().take(4) {
+            let v = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "—".into() };
+            tip += &format!("\n{} {}{}", d.name, v, if d.charging && !d.stale { " (charging)" } else { "" });
+        }
+        let mut face = TrayFace::Logo;
+        if let Some(key) = &self.cfg.tray_device {
+            if let Some(d) = snap.devices.iter().find(|d| &d.key == key) {
+                let threshold = self.cfg.device(key).map(|c| c.threshold).unwrap_or(20);
+                if let Some(p) = d.percent {
+                    let color = if d.charging && !d.stale { gfx::MINT } else if threshold > 0 && p <= threshold { gfx::ORANGE } else { 0 };
+                    face = TrayFace::Number { value: p, color };
+                }
+            }
+        }
+        self.tray.set(&face, &tip);
+    }
+
+    fn evaluate_alerts(&mut self) {
+        let snap = {
+            let mut s = self.shared.snap.lock().unwrap();
+            if !s.fresh_poll { return; }
+            s.fresh_poll = false;
+            s.clone()
+        };
+        let mut fired = std::mem::take(&mut self.cfg.alerts_fired);
+        let before = fired.clone();
+        for d in snap.devices.iter().filter(|d| !d.stale) {
+            let threshold = self.cfg.device(&d.key).map(|c| c.threshold).unwrap_or(20);
+            let r = alerts::Reading { percent: d.percent, charging: d.charging, asleep: d.asleep, connected: d.connected };
+            if alerts::evaluate(&d.key, r, threshold, &mut fired) {
+                let p = d.percent.unwrap_or(0);
+                let name = if d.name.is_empty() { "Device".to_string() } else { d.name.clone() };
+                self.push_toast(Toast { kind: ToastKind::LowBattery { device_icon: Icon::for_kind(&d.kind) }, title: "Low battery".into(), line: format!("{name} · {p}%") });
+            }
+        }
+        self.cfg.alerts_fired = fired;
+        if self.cfg.alerts_fired != before { self.cfg.save(); }
+    }
+
+    // ------------------------------------------------------------ panel
+
+    fn layout_panel(&mut self, reposition: bool) {
+        let (w_dip, h_dip) = views::panel_size(&self.view);
+        let hwnd = self.panel.hwnd;
+        let visible = win::is_visible(hwnd);
+        let (x, y, scale) = if reposition || !visible {
+            let (cx, cy) = win::cursor();
+            let m = win::monitor_at(cx, cy);
+            let s = m.dpi / 96.0;
+            let (w, h) = ((w_dip * s) as i32, (h_dip * s) as i32);
+            match self.cfg.panel_pos.filter(|p| win::point_on_screen(p.x + 20, p.y + 20)) {
+                Some(p) => {
+                    let m2 = win::monitor_at(p.x + 20, p.y + 20);
+                    let s2 = m2.dpi / 96.0;
+                    let (x, y) = win::clamp_to_work(p.x, p.y, (w_dip * s2) as i32, (h_dip * s2) as i32);
+                    (x, y, s2)
+                }
+                None => {
+                    // Above the tray, inside the work area of the monitor with the cursor.
+                    let margin = (12.0 * s) as i32;
+                    let tray = self.tray.rect();
+                    let anchor_x = tray.filter(|r| r.left >= m.rect.left && r.right <= m.rect.right).map(|r| (r.left + r.right) / 2 + w / 3).unwrap_or(m.work.right);
+                    let x = (anchor_x - w).min(m.work.right - w - margin).max(m.work.left + margin);
+                    let y = m.work.bottom - h - margin;
+                    (x, y, s)
+                }
+            }
+        } else {
+            let r = win::window_rect(hwnd);
+            (r.left, r.top, win::dpi_of(hwnd) / 96.0)
+        };
+        let (w, h) = ((w_dip * scale).round() as i32, (h_dip * scale).round() as i32);
+        win::place(hwnd, x, y, w, h, true, false);
+        self.panel.resize_canvas();
+        self.panel.size = (w_dip, h_dip);
+    }
+
+    pub fn show_panel(&mut self) {
+        if self.capturing { return; }
+        self.refresh(false);
+        self.layout_panel(true);
+        unsafe {
+            let _ = ShowWindow(self.panel.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.panel.hwnd);
+        }
+        self.panel.focus = None;
+        self.update_demand();
+        win::invalidate(self.panel.hwnd);
+    }
+
+    pub fn hide_panel(&mut self) {
+        if !win::is_visible(self.panel.hwnd) { return; }
+        win::hide(self.panel.hwnd);
+        self.hide_tip();
+        self.last_hide = Instant::now();
+        self.update_demand();
+    }
+
+    pub fn toggle_panel(&mut self) {
+        if win::is_visible(self.panel.hwnd) { self.hide_panel(); }
+        // A click on the tray icon first deactivates (hides) the panel: do not reopen it at once.
+        else if self.last_hide.elapsed() > Duration::from_millis(250) { self.show_panel(); }
+    }
+
+    // ------------------------------------------------------------ bar
+
+    fn layout_bar(&mut self) {
+        let w_dip = views::bar_width(&self.view);
+        let hwnd = self.bar.hwnd;
+        let (x, y, s) = if win::is_visible(hwnd) {
+            let r = win::window_rect(hwnd);
+            (r.left, r.top, win::dpi_of(hwnd) / 96.0)
+        } else {
+            match self.cfg.bar_pos.filter(|p| win::point_on_screen(p.x + 10, p.y + 10)) {
+                Some(p) => { let m = win::monitor_at(p.x + 10, p.y + 10); (p.x, p.y, m.dpi / 96.0) }
+                None => {
+                    let m = win::monitor_at(win::cursor().0, win::cursor().1);
+                    let s = m.dpi / 96.0;
+                    let (w, h) = ((w_dip * s) as i32, (views::BAR_H * s) as i32);
+                    (m.work.right - w - (12.0 * s) as i32, m.work.bottom - h - (8.0 * s) as i32, s)
+                }
+            }
+        };
+        let (w, h) = ((w_dip * s).round() as i32, (views::BAR_H * s).round() as i32);
+        let (x, y) = win::clamp_to_work(x, y, w, h);
+        win::place(hwnd, x, y, w, h, true, false);
+        self.bar.resize_canvas();
+        self.bar.size = (w_dip, views::BAR_H);
+    }
+
+    pub fn show_bar(&mut self, on: bool) {
+        self.cfg.bar_visible = on;
+        if on {
+            self.refresh(false);
+            self.layout_bar();
+            unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
+        } else {
+            win::hide(self.bar.hwnd);
+        }
+        self.cfg.save();
+        self.update_demand();
+    }
+
+    /// Snaps a dropped bar to a nearby work-area edge (taskbar side included).
+    fn snap_bar(&mut self) {
+        let r = win::window_rect(self.bar.hwnd);
+        let m = win::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let s = m.dpi / 96.0;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let snap = (24.0 * s) as i32;
+        let gap = (6.0 * s) as i32;
+        let (mut x, mut y) = (r.left, r.top);
+        if (m.work.bottom - r.bottom).abs() < snap { y = m.work.bottom - h - gap; }
+        if (r.top - m.work.top).abs() < snap { y = m.work.top + gap; }
+        if (m.work.right - r.right).abs() < snap { x = m.work.right - w - gap; }
+        if (r.left - m.work.left).abs() < snap { x = m.work.left + gap; }
+        let (x, y) = win::clamp_to_work(x, y, w, h);
+        win::place(self.bar.hwnd, x, y, w, h, true, false);
+        self.cfg.bar_pos = Some(crate::config::SavedPos { x, y });
+        self.cfg.save();
+    }
+
+    fn check_fullscreen(&mut self) {
+        if !self.cfg.hide_on_fullscreen || !self.cfg.bar_visible || self.capturing { return; }
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        let full = win::fullscreen_app_active(&ours);
+        let bar_mon = win::monitor_of(self.bar.hwnd).handle;
+        let should_hide = full.map(|m| m == bar_mon).unwrap_or(false);
+        if should_hide && !self.fullscreen_hidden {
+            self.fullscreen_hidden = true;
+            win::hide(self.bar.hwnd);
+            self.update_demand();
+        } else if !should_hide && self.fullscreen_hidden {
+            self.fullscreen_hidden = false;
+            unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
+            self.update_demand();
+        }
+        if full.is_none() && self.toast_data.is_none() && !self.pending_toasts.is_empty() {
+            let t = self.pending_toasts.remove(0);
+            self.show_toast(t);
+        }
+    }
+
+    // ------------------------------------------------------------ toast & tooltip
+
+    pub fn push_toast(&mut self, t: Toast) {
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        if self.toast_data.is_some() || win::fullscreen_app_active(&ours).is_some() { self.pending_toasts.push(t); return; }
+        self.show_toast(t);
+    }
+
+    fn show_toast(&mut self, t: Toast) {
+        let m = win::monitor_at(win::cursor().0, win::cursor().1);
+        let primary = win::monitor_info(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(GetDesktopWindow(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) });
+        let m = if self.cfg.bar_visible { win::monitor_of(self.bar.hwnd) } else { let _ = m; primary };
+        let s = m.dpi / 96.0;
+        let (w, h) = ((views::TOAST_W * s) as i32, (views::TOAST_H * s) as i32);
+        let margin = (14.0 * s) as i32;
+        let mut y = m.work.bottom - h - margin;
+        if self.cfg.bar_visible && win::is_visible(self.bar.hwnd) {
+            let br = win::window_rect(self.bar.hwnd);
+            if br.bottom > y && br.top < y + h && br.right > m.work.right - w - margin { y = br.top - h - margin / 2; }
+        }
+        win::place(self.toast.hwnd, m.work.right - w - margin, y, w, h, true, false);
+        self.toast.resize_canvas();
+        self.toast_data = Some(t);
+        unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); }
+        win::invalidate(self.toast.hwnd);
+        win::set_timer(self.main, T_TOAST, 8000);
+    }
+
+    fn close_toast(&mut self) {
+        win::kill_timer(self.main, T_TOAST);
+        win::hide(self.toast.hwnd);
+        self.toast_data = None;
+        if !self.pending_toasts.is_empty() {
+            let t = self.pending_toasts.remove(0);
+            self.show_toast(t);
+        }
+    }
+
+    fn schedule_tip(&mut self, hwnd: HWND, id: Id, immediate: bool) {
+        if self.tip_owner == (hwnd, id) && (win::is_visible(self.tip.hwnd) || !immediate) { return; }
+        self.tip_owner = (hwnd, id);
+        win::hide(self.tip.hwnd);
+        if id == Id::None || id == Id::Drag { win::kill_timer(self.main, T_TIP); return; }
+        if immediate { self.show_tip(); } else { win::set_timer(self.main, T_TIP, 450); }
+    }
+
+    fn surface_mut(&mut self, hwnd: HWND) -> Option<&mut Surface> {
+        if hwnd == self.panel.hwnd { Some(&mut self.panel) }
+        else if hwnd == self.bar.hwnd { Some(&mut self.bar) }
+        else if hwnd == self.toast.hwnd { Some(&mut self.toast) }
+        else if let Some(s) = self.settings.as_mut().filter(|s| s.surface.hwnd == hwnd) { Some(&mut s.surface) }
+        else { None }
+    }
+
+    fn surface(&self, hwnd: HWND) -> Option<&Surface> {
+        if hwnd == self.panel.hwnd { Some(&self.panel) }
+        else if hwnd == self.bar.hwnd { Some(&self.bar) }
+        else if hwnd == self.toast.hwnd { Some(&self.toast) }
+        else if let Some(s) = self.settings.as_ref().filter(|s| s.surface.hwnd == hwnd) { Some(&s.surface) }
+        else { None }
+    }
+
+    fn show_tip(&mut self) {
+        win::kill_timer(self.main, T_TIP);
+        let (hwnd, id) = self.tip_owner;
+        let Some(surf) = self.surface(hwnd) else { return };
+        let Some(hit) = surf.hit(id) else { return };
+        if hit.tip.is_empty() || !win::is_visible(hwnd) { return; }
+        let text = hit.tip.clone();
+        let Some((x, y, w, h)) = surf.screen_rect(id) else { return };
+        let m = win::monitor_at(x + w / 2, y + h / 2);
+        let s = m.dpi / 96.0;
+        let (tw, th) = views::tip_size(&text);
+        let (tw, th) = ((tw * s) as i32, (th * s) as i32);
+        let gap = (6.0 * s) as i32;
+        let mut ty = y - th - gap;
+        if ty < m.work.top { ty = y + h + gap; }
+        let tx = (x + w / 2 - tw / 2).max(m.work.left + gap).min(m.work.right - tw - gap);
+        self.tip_text = text;
+        win::place(self.tip.hwnd, tx, ty, tw, th, true, false);
+        self.tip.resize_canvas();
+        unsafe { let _ = ShowWindow(self.tip.hwnd, SW_SHOWNOACTIVATE); }
+        win::invalidate(self.tip.hwnd);
+    }
+
+    /// Live values change while a tooltip is open: keep its text current.
+    fn refresh_tip_text(&mut self) {
+        if !win::is_visible(self.tip.hwnd) { return; }
+        let (hwnd, id) = self.tip_owner;
+        let new = self.surface(hwnd).and_then(|s| s.hit(id)).map(|h| h.tip.clone());
+        if let Some(t) = new { if t != self.tip_text { self.show_tip(); } }
+    }
+
+    pub fn hide_tip(&mut self) {
+        win::kill_timer(self.main, T_TIP);
+        win::hide(self.tip.hwnd);
+        self.tip_owner = (HWND::default(), Id::None);
+    }
+
+    // ------------------------------------------------------------ actions
+
+    pub fn start_capture(&mut self, from_panel: bool) {
+        if self.capturing { return; }
+        self.capturing = true;
+        self.panel_before_capture = from_panel && self.cfg.pinned && win::is_visible(self.panel.hwnd);
+        self.hide_panel();
+        self.hide_tip();
+        if self.toast_data.is_some() { win::hide(self.toast.hwnd); }
+        let opts = glance_capture::CaptureOptions { default_color: self.cfg.pen_color, accent: gfx::MINT, save_dir: self.cfg.save_dir() };
+        let result = self.capture_result.clone();
+        let main = self.main.0 as isize;
+        let delay = if from_panel { 180 } else { 30 };
+        std::thread::Builder::new().name("capture".into()).spawn(move || {
+            // Let DWM remove the panel from the screen before it is frozen.
+            std::thread::sleep(Duration::from_millis(delay));
+            unsafe {
+                use windows::Win32::System::Com::*;
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let r = std::panic::catch_unwind(|| glance_capture::run(&opts)).unwrap_or_else(|_| Err("capture crashed".into()));
+            *result.lock().unwrap() = Some(r);
+            unsafe { let _ = PostMessageW(Some(HWND(main as _)), WM_APP_CAPTURE_DONE, WPARAM(0), LPARAM(0)); }
+        }).ok();
+    }
+
+    fn capture_done(&mut self) {
+        self.capturing = false;
+        let r = self.capture_result.lock().unwrap().take();
+        match r {
+            Some(Ok(glance_capture::CaptureOutcome::Saved(p))) => {
+                let shown = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                self.push_toast(Toast { kind: ToastKind::Info, title: "Saved".into(), line: crate::config::short(&shown, 40) });
+            }
+            Some(Err(e)) => {
+                crate::log(&format!("capture failed: {e}"));
+                self.push_toast(Toast { kind: ToastKind::Warning, title: "Capture failed".into(), line: crate::config::short(&e, 40) });
+            }
+            _ => {}
+        }
+        if self.toast_data.is_some() { unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); } }
+        if self.panel_before_capture { self.show_panel(); }
+    }
+
+    fn run_action(&mut self, i: usize) {
+        let Some(a) = self.cfg.actions.get(i).cloned() else { return };
+        let result: Result<bool, String> = match &a {
+            Action::App { path, .. } | Action::Folder { path, .. } => {
+                let r = actions::open(path).map(|_| false);
+                if r.is_ok() && !self.cfg.pinned { self.hide_panel(); }
+                r
+            }
+            Action::Mute => actions::toggle_mute().map(|m| { self.muted = m; false }),
+            Action::PlayPause => { actions::play_pause(); Ok(false) }
+            Action::NextTrack => { actions::next_track(); Ok(false) }
+            Action::Capture => { self.start_capture(true); Ok(false) }
+            Action::Text { text, .. } => actions::copy_text(self.main, text).map(|_| true),
+            Action::Image { path, .. } => actions::copy_image(self.main, path).map(|_| true),
+        };
+        match result {
+            Ok(true) => { self.flash = Some(i); win::set_timer(self.main, T_FLASH, 900); self.refresh(false); }
+            Ok(false) => self.refresh(false),
+            Err(e) => {
+                crate::log(&format!("action failed: {e}"));
+                self.push_toast(Toast { kind: ToastKind::Warning, title: a.title(), line: crate::config::short(&e, 44) });
+            }
+        }
+    }
+
+    fn click(&mut self, hwnd: HWND, id: Id) {
+        if hwnd == self.panel.hwnd {
+            match id {
+                Id::Pin => { self.cfg.pinned = !self.cfg.pinned; self.cfg.save(); self.refresh(false); }
+                Id::Collapse => { self.hide_panel(); self.show_bar(true); }
+                Id::Gear => { self.open_settings(None); }
+                Id::Action(i) => self.run_action(i as usize),
+                Id::Device(_) | Id::Metric(_) => { let o = self.tip_owner; if o.1 != id { self.schedule_tip(hwnd, id, true); } }
+                _ => {}
+            }
+        } else if hwnd == self.bar.hwnd {
+            match id {
+                Id::Expand => self.show_panel(),
+                Id::Metric(_) | Id::Device(_) => self.show_panel(),
+                _ => {}
+            }
+        } else if hwnd == self.toast.hwnd {
+            match id {
+                Id::Close => self.close_toast(),
+                Id::Body => {
+                    let low = matches!(self.toast_data.as_ref().map(|t| &t.kind), Some(ToastKind::LowBattery { .. }));
+                    let saved = self.toast_data.as_ref().map(|t| t.title == "Saved").unwrap_or(false);
+                    self.close_toast();
+                    if low { self.show_panel(); }
+                    if saved { let _ = actions::open(&self.cfg.save_dir().to_string_lossy()); }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn open_settings(&mut self, page: Option<usize>) {
+        if !self.cfg.pinned { self.hide_panel(); }
+        if self.settings.is_none() { self.settings = Some(crate::settings::Settings::create(self)); }
+        if let Some(p) = page { if let Some(s) = self.settings.as_mut() { s.page = p; } }
+        if let Some(s) = self.settings.as_mut() { s.show(); }
+    }
+
+    // ------------------------------------------------------------ updates
+
+    pub fn check_updates(&mut self, manual: bool) {
+        {
+            let mut u = self.update.lock().unwrap();
+            if matches!(*u, UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Installing) { return; }
+            *u = UpdateState::Checking;
+        }
+        self.cfg.last_update_check = crate::state::now_unix();
+        self.cfg.save();
+        let st = self.update.clone();
+        let main = self.main.0 as isize;
+        std::thread::spawn(move || {
+            let r = glance_update::check_latest(env!("CARGO_PKG_VERSION"));
+            *st.lock().unwrap() = match r {
+                Ok(Some(rel)) => UpdateState::Available(rel),
+                Ok(None) => UpdateState::UpToDate,
+                Err(e) => if manual { UpdateState::Error(e) } else { UpdateState::Idle },
+            };
+            unsafe { let _ = PostMessageW(Some(HWND(main as _)), WM_APP_UPDATE, WPARAM(0), LPARAM(0)); }
+        });
+    }
+
+    pub fn install_update(&mut self) {
+        let rel = match &*self.update.lock().unwrap() { UpdateState::Available(r) => r.clone(), _ => return };
+        *self.update.lock().unwrap() = UpdateState::Downloading(0, None);
+        let st = self.update.clone();
+        let main = self.main.0 as isize;
+        std::thread::spawn(move || {
+            let post = || unsafe { let _ = PostMessageW(Some(HWND(main as _)), WM_APP_UPDATE, WPARAM(0), LPARAM(0)); };
+            let mut last = Instant::now();
+            let mut progress = |done: u64, total: Option<u64>| {
+                if last.elapsed() > Duration::from_millis(200) {
+                    last = Instant::now();
+                    *st.lock().unwrap() = UpdateState::Downloading(done, total);
+                    post();
+                }
+            };
+            let r = glance_update::download(&rel, &mut progress).and_then(|path| {
+                *st.lock().unwrap() = UpdateState::Installing;
+                post();
+                glance_update::launch_installer(&path)
+            });
+            match r {
+                Ok(()) => { *st.lock().unwrap() = UpdateState::Installing; post(); }
+                Err(e) => { *st.lock().unwrap() = UpdateState::Error(e); post(); }
+            }
+        });
+    }
+
+    fn update_changed(&mut self) {
+        let state = self.update.lock().unwrap().clone();
+        if state == UpdateState::Installing {
+            // The installer closes Glance (CloseApplications); quit ourselves so files are free.
+            self.cfg.save();
+            unsafe { PostQuitMessage(0); }
+            return;
+        }
+        self.refresh(false);
+    }
+
+    // ------------------------------------------------------------ tray menu
+
+    fn tray_menu(&mut self) {
+        let update = match &*self.update.lock().unwrap() { UpdateState::Available(r) => Some(r.version.clone()), _ => None };
+        let bar_on = self.cfg.bar_visible;
+        let capture_key = self.cfg.capture_hotkey.text();
+        let panel_key = self.cfg.panel_hotkey.text();
+        let main = self.main;
+        self.defer(move || unsafe {
+            let m = CreatePopupMenu().unwrap_or_default();
+            let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| { let t = win::wide(text); let _ = AppendMenuW(m, flags, id, windows::core::PCWSTR(t.as_ptr())); };
+            add(1, &format!("Open panel\t{panel_key}"), MF_STRING);
+            add(2, "Compact bar", if bar_on { MF_STRING | MF_CHECKED } else { MF_STRING });
+            add(3, &format!("Capture region\t{capture_key}"), MF_STRING);
+            add(0, "", MF_SEPARATOR);
+            add(4, "Settings", MF_STRING);
+            if let Some(v) = &update { add(5, &format!("Update to {v}"), MF_STRING); }
+            add(0, "", MF_SEPARATOR);
+            add(9, "Exit Glance", MF_STRING);
+            let _ = SetForegroundWindow(main);
+            let (x, y) = win::cursor();
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, None, main, None);
+            let _ = DestroyMenu(m);
+            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+            with_app(|a| match cmd.0 {
+                1 => a.show_panel(),
+                2 => a.show_bar(!a.cfg.bar_visible),
+                3 => a.start_capture(false),
+                4 => a.open_settings(None),
+                5 => { a.open_settings(Some(crate::settings::PAGE_ABOUT)); a.install_update(); }
+                9 => PostQuitMessage(0),
+                _ => {}
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ messages
+
+    fn paint(&mut self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        unsafe { BeginPaint(hwnd, &mut ps); }
+        let view = self.view.clone();
+        let toast = self.toast_data.clone();
+        let tip_text = self.tip_text.clone();
+        let is_tip = hwnd == self.tip.hwnd;
+        let (panel_h, bar_h, toast_h) = (self.panel.hwnd, self.bar.hwnd, self.toast.hwnd);
+        let surf: &mut Surface = if is_tip { &mut self.tip } else if let Some(s) = self.surface_mut(hwnd) { s } else { unsafe { let _ = EndPaint(hwnd, &ps); } return; };
+        if surf.ensure_canvas() {
+            let (hover, focus) = (surf.hover, surf.focused());
+            let focus_id = focus;
+            let mut hits = std::mem::take(&mut surf.hits);
+            let c = surf.canvas.as_mut().unwrap();
+            let bg = if is_tip { 0x20242C } else { gfx::BG };
+            c.begin(bg);
+            if hwnd == panel_h { views::draw_panel(c, &view, &mut hits, hover, focus); }
+            else if hwnd == bar_h { views::draw_bar(c, &view, &mut hits, hover); }
+            else if hwnd == toast_h { if let Some(t) = &toast { views::draw_toast(c, t, &mut hits, hover); } }
+            else if is_tip { views::draw_tip(c, &tip_text); }
+            let ok = c.end();
+            surf.hits = hits;
+            surf.keep_focus(focus_id);
+            if !ok { surf.canvas = None; win::invalidate(hwnd); }
+        }
+        unsafe { let _ = EndPaint(hwnd, &ps); }
+    }
+
+    fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if let Some(s) = self.settings.as_ref() {
+            if s.owns(hwnd) { return crate::settings::handle(self, hwnd, msg, wp, lp); }
+        }
+        if hwnd == self.main { return self.handle_main(msg, wp, lp); }
+        match msg {
+            WM_PAINT => { self.paint(hwnd); Some(LRESULT(0)) }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_SIZE => { if let Some(s) = self.surface_mut(hwnd) { s.resize_canvas(); } if hwnd == self.tip.hwnd { self.tip.resize_canvas(); } None }
+            WM_DPICHANGED => {
+                if hwnd == self.panel.hwnd { self.panel.canvas = None; self.layout_panel(false); }
+                else if hwnd == self.bar.hwnd { self.bar.canvas = None; self.layout_bar(); }
+                else if let Some(s) = self.surface_mut(hwnd) { s.canvas = None; }
+                win::invalidate(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEACTIVATE if hwnd == self.bar.hwnd || hwnd == self.toast.hwnd || hwnd == self.tip.hwnd => Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_NCHITTEST if hwnd == self.tip.hwnd => Some(LRESULT(HTTRANSPARENT as isize)),
+            WM_MOUSEMOVE => { self.mouse_move(hwnd, lp); Some(LRESULT(0)) }
+            WM_MOUSELEAVE => {
+                if let Some(s) = self.surface_mut(hwnd) { s.tracking = false; s.hover = Id::None; }
+                win::invalidate(hwnd);
+                if self.tip_owner.0 == hwnd { self.hide_tip(); }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = win::lparam_xy(lp);
+                let wr = win::window_rect(hwnd);
+                let is_bar = hwnd == self.bar.hwnd;
+                if let Some(s) = self.surface_mut(hwnd) {
+                    let id = s.id_at(x, y);
+                    s.pressed = id;
+                    s.moved = false;
+                    if id == Id::Drag || is_bar {
+                        s.drag = Some((win::cursor(), (wr.left, wr.top)));
+                        unsafe { SetCapture(hwnd); }
+                    }
+                }
+                self.hide_tip();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = win::lparam_xy(lp);
+                let mut clicked = None;
+                let mut dragged = false;
+                if let Some(s) = self.surface_mut(hwnd) {
+                    if s.drag.take().is_some() { unsafe { let _ = ReleaseCapture(); } dragged = s.moved; }
+                    let id = s.id_at(x, y);
+                    if !dragged && id == s.pressed && id != Id::None && id != Id::Drag { clicked = Some(id); }
+                    s.pressed = Id::None;
+                }
+                if dragged {
+                    if hwnd == self.bar.hwnd { self.snap_bar(); }
+                    if hwnd == self.panel.hwnd {
+                        let r = win::window_rect(hwnd);
+                        self.cfg.panel_pos = Some(crate::config::SavedPos { x: r.left, y: r.top });
+                        self.cfg.save();
+                    }
+                }
+                if let Some(id) = clicked { self.click(hwnd, id); }
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONUP if hwnd == self.bar.hwnd => { self.tray_menu(); Some(LRESULT(0)) }
+            WM_KEYDOWN if hwnd == self.panel.hwnd => {
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                match vk {
+                    VK_ESCAPE => self.hide_panel(),
+                    VK_TAB | VK_RIGHT | VK_LEFT | VK_DOWN | VK_UP => {
+                        let back = vk == VK_LEFT || vk == VK_UP || (vk == VK_TAB && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                        self.panel.move_focus(back);
+                        let f = self.panel.focused();
+                        self.schedule_tip(hwnd, f, true);
+                        win::invalidate(hwnd);
+                    }
+                    VK_RETURN | VK_SPACE => { let f = self.panel.focused(); if f != Id::None { self.click(hwnd, f); } }
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE if hwnd == self.panel.hwnd => {
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !self.cfg.pinned {
+                    let next = HWND(lp.0 as _);
+                    let to_settings = self.settings.as_ref().map(|s| s.owns(next)).unwrap_or(false);
+                    if !to_settings { self.hide_panel(); }
+                }
+                None
+            }
+            WM_CLOSE => { if hwnd == self.panel.hwnd { self.hide_panel(); } Some(LRESULT(0)) }
+            _ => None,
+        }
+    }
+
+    fn mouse_move(&mut self, hwnd: HWND, lp: LPARAM) {
+        let (x, y) = win::lparam_xy(lp);
+        let mut new_hover = Id::None;
+        let mut moved_to = None;
+        if let Some(s) = self.surface_mut(hwnd) {
+            if !s.tracking { win::track_leave(hwnd); s.tracking = true; }
+            if let Some((start, origin)) = s.drag {
+                let (cx, cy) = win::cursor();
+                let (dx, dy) = (cx - start.0, cy - start.1);
+                if dx.abs() + dy.abs() > 3 || s.moved {
+                    s.moved = true;
+                    moved_to = Some((origin.0 + dx, origin.1 + dy));
+                }
+            }
+            new_hover = s.id_at(x, y);
+            if new_hover != s.hover { s.hover = new_hover; win::invalidate(hwnd); }
+        }
+        if let Some((nx, ny)) = moved_to {
+            unsafe { let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            self.hide_tip();
+            return;
+        }
+        self.schedule_tip(hwnd, new_hover, false);
+    }
+
+    fn handle_main(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_APP_DATA => { self.evaluate_alerts(); self.refresh(false); Some(LRESULT(0)) }
+            WM_APP_SHOW => { self.show_panel(); Some(LRESULT(0)) }
+            WM_APP_CAPTURE_DONE => { self.capture_done(); Some(LRESULT(0)) }
+            WM_APP_UPDATE => { self.update_changed(); Some(LRESULT(0)) }
+            WM_TRAY => {
+                let ev = (lp.0 & 0xFFFF) as u32;
+                match ev {
+                    // Version 4 icons send NIN_SELECT for a left click (raw button messages too: ignored).
+                    NIN_SELECT_ | NIN_KEYSELECT_ => self.toggle_panel(),
+                    WM_CONTEXTMENU => self.tray_menu(),
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_HOTKEY => {
+                match wp.0 as i32 {
+                    HK_PANEL => self.toggle_panel_hotkey(),
+                    HK_CAPTURE => self.start_capture(false),
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                match wp.0 {
+                    T_FULLSCREEN => self.check_fullscreen(),
+                    T_TIP => self.show_tip(),
+                    T_TOAST => self.close_toast(),
+                    T_FLASH => { win::kill_timer(self.main, T_FLASH); self.flash = None; self.refresh(false); }
+                    T_UPDATE_CHECK => {
+                        win::set_timer(self.main, T_UPDATE_CHECK, 3_600_000);
+                        if self.cfg.auto_update_check && crate::state::now_unix().saturating_sub(self.cfg.last_update_check) > 86_400 { self.check_updates(false); }
+                    }
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_POWERBROADCAST => {
+                const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+                if wp.0 == PBT_APMRESUMEAUTOMATIC { self.shared.refresh_battery(); }
+                Some(LRESULT(1))
+            }
+            WM_DEVICECHANGE => { self.shared.refresh_battery(); Some(LRESULT(1)) }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                if win::is_visible(self.bar.hwnd) { self.layout_bar(); }
+                self.tray.readd();
+                self.refresh(false);
+                None
+            }
+            WM_ENDSESSION => { self.cfg.save(); None }
+            m if m == self.wm_taskbar_created => { self.tray.readd(); self.refresh(false); Some(LRESULT(0)) }
+            _ => None,
+        }
+    }
+
+    fn toggle_panel_hotkey(&mut self) {
+        if win::is_visible(self.panel.hwnd) {
+            // Visible but behind another window: bring it forward instead of hiding.
+            if unsafe { GetForegroundWindow() } != self.panel.hwnd { unsafe { let _ = SetForegroundWindow(self.panel.hwnd); } } else { self.hide_panel(); }
+        } else {
+            self.show_panel();
+        }
+    }
+}
+
+// NIN_SELECT = WM_USER + 0, NIN_KEYSELECT = NIN_SELECT | 1 (shellapi.h)
+const NIN_SELECT_: u32 = WM_USER;
+const NIN_KEYSELECT_: u32 = WM_USER + 1;
