@@ -11,6 +11,7 @@ mod imageio;
 mod keyhook;
 mod settings;
 mod state;
+mod taskstrip;
 mod tray;
 mod ui;
 mod views;

@@ -135,10 +135,13 @@ impl Canvas {
     }
 
     /// Off-screen canvas over a WIC bitmap (1 DIP = 1 px), e.g. for tray icons.
-    pub fn offscreen(size: u32) -> Option<(Canvas, IWICBitmap)> {
+    pub fn offscreen(size: u32) -> Option<(Canvas, IWICBitmap)> { Self::offscreen_wh(size, size) }
+
+    /// Transparent off-screen canvas of `w` x `h` px (premultiplied BGRA).
+    pub fn offscreen_wh(width: u32, height: u32) -> Option<(Canvas, IWICBitmap)> {
         let f = factories();
         unsafe {
-            let bmp = f.wic.CreateBitmap(size, size, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+            let bmp = f.wic.CreateBitmap(width.max(1), height.max(1), &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -166,6 +169,15 @@ impl Canvas {
             let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let w: Vec<u16> = s.encode_utf16().collect();
+            self.rt.DrawText(&w, &tf, &r.d2d(), self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_NATURAL);
+        }
+    }
+
+    /// Left-aligned, vertically centred text in the taskbar font (Segoe UI, `size` px).
+    pub fn text_left(&self, s: &str, r: R, size: f32, c: u32) {
+        unsafe {
+            let Some(tf) = taskbar_format(&self.f.dw, size) else { return };
             let w: Vec<u16> = s.encode_utf16().collect();
             self.rt.DrawText(&w, &tf, &r.d2d(), self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_NATURAL);
         }
@@ -322,6 +334,22 @@ pub fn measure_with(dw: &IDWriteFactory, tf: &IDWriteTextFormat, s: &str) -> f32
         let _ = layout.GetMetrics(&mut m);
         m.widthIncludingTrailingWhitespace
     }
+}
+
+fn taskbar_format(dw: &IDWriteFactory, size: f32) -> Option<IDWriteTextFormat> {
+    unsafe {
+        let tf = dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).ok()?;
+        let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Some(tf)
+    }
+}
+
+/// Width of `s` drawn with [`Canvas::text_left`] at `size` px.
+pub fn measure_taskbar(s: &str, size: f32) -> f32 {
+    let f = factories();
+    match taskbar_format(&f.dw, size) { Some(tf) => measure_with(&f.dw, &tf, s), None => s.len() as f32 * size * 0.55 }
 }
 
 /// Measures text without a window (layout before the window exists).

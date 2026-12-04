@@ -56,6 +56,7 @@ pub struct App {
     pub tip: Surface,
     pub settings: Option<crate::settings::Settings>,
     pub tray: Tray,
+    pub strip: crate::taskstrip::Strip,
     pub view: View,
     toast_data: Option<Toast>,
     pending_toasts: Vec<Toast>,
@@ -130,6 +131,7 @@ pub fn run(shared: Arc<Shared>) {
         tip: Surface::new(tip),
         settings: None,
         tray: Tray::new(main),
+        strip: crate::taskstrip::Strip::new(),
         view: View::default(),
         toast_data: None,
         pending_toasts: Vec::new(),
@@ -348,17 +350,16 @@ impl App {
             let v = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "—".into() };
             tip += &format!("\n{} {}{}", d.name, v, if d.charging && !d.stale { " (charging)" } else { "" });
         }
-        // Devices chosen for the tray get their own icon: glyph on top, percentage below.
+        // Devices chosen for the tray go to the taskbar strip: glyph and percentage side by side.
         let mut list = Vec::new();
         for c in self.cfg.devices.iter().filter(|c| c.tray) {
             let Some(d) = snap.devices.iter().find(|d| d.key == c.key) else { continue };
-            let text = match (d.percent, &d.level_text) { (Some(p), _) => p.to_string(), (None, Some(t)) => t.chars().take(3).collect(), _ => "–".into() };
+            let text = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "–".into() };
             let low = d.percent.map(|p| c.threshold > 0 && p <= c.threshold).unwrap_or(false);
             let color = if d.charging && !d.stale { gfx::MINT } else if low { gfx::ORANGE } else { 0 };
-            let tip = format!("{} {}{}", d.name, match d.percent { Some(p) => format!("{p}%"), None => text.clone() }, if d.charging && !d.stale { " (charging)" } else { "" });
-            list.push(crate::tray::TrayDevice { key: c.key.clone(), icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color, tip });
+            list.push(crate::taskstrip::StripItem { icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color });
         }
-        self.tray.set_devices(&list);
+        self.strip.set(list);
         let face = TrayFace::Logo;
         self.tray.set(&face, &tip);
     }
@@ -548,7 +549,7 @@ impl App {
 
     fn check_fullscreen(&mut self) {
         if self.capturing { return; }
-        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
         let full = win::fullscreen_app_active(&ours);
         let bar_mon = win::monitor_of(self.bar.hwnd).handle;
         let should_hide = self.cfg.hide_on_fullscreen && self.cfg.bar_visible && full.map(|m| m == bar_mon).unwrap_or(false);
@@ -561,13 +562,17 @@ impl App {
             if self.cfg.bar_visible && !self.bar_swapped { unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); } }
             self.update_demand();
         }
+        // The strip sits on the primary taskbar: hide it while a full-screen app covers that monitor.
+        let primary = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
+        self.strip.set_fullscreen(full == Some(primary));
+        self.strip.update();
         if full.is_none() { self.next_toast(); }
     }
 
     /// Shows the next queued toast unless one is open or an app is full screen.
     fn next_toast(&mut self) {
         if self.toast_data.is_some() || self.pending_toasts.is_empty() { return; }
-        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
         if win::fullscreen_app_active(&ours).is_some() { return; }
         let t = self.pending_toasts.remove(0);
         self.show_toast(t);
@@ -576,7 +581,7 @@ impl App {
     // ------------------------------------------------------------ toast & tooltip
 
     pub fn push_toast(&mut self, t: Toast) {
-        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
         if self.toast_data.is_some() || win::fullscreen_app_active(&ours).is_some() { self.pending_toasts.push(t); return; }
         self.show_toast(t);
     }
@@ -702,6 +707,9 @@ impl App {
             Some(Ok(glance_capture::CaptureOutcome::Saved(p))) => {
                 let shown = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 self.push_toast(Toast { kind: ToastKind::Info, title: "Saved".into(), line: crate::config::short(&shown, 40) });
+            }
+            Some(Ok(glance_capture::CaptureOutcome::Copied)) => {
+                self.push_toast(Toast { kind: ToastKind::Info, title: "Copied".into(), line: "Image is on the clipboard".into() });
             }
             Some(Err(e)) => {
                 crate::log(&format!("capture failed: {e}"));
@@ -918,6 +926,14 @@ impl App {
             if s.owns(hwnd) { return crate::settings::handle(self, hwnd, msg, wp, lp); }
         }
         if hwnd == self.main { return self.handle_main(msg, wp, lp); }
+        if hwnd == self.strip.hwnd {
+            return match msg {
+                WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+                WM_LBUTTONUP => { self.toggle_panel(); Some(LRESULT(0)) }
+                WM_RBUTTONUP => { self.tray_menu(); Some(LRESULT(0)) }
+                _ => None,
+            };
+        }
         match msg {
             WM_PAINT => { self.paint(hwnd); Some(LRESULT(0)) }
             WM_ERASEBKGND => Some(LRESULT(1)),
@@ -1091,6 +1107,7 @@ impl App {
             WM_DEVICECHANGE => { self.shared.refresh_battery(); Some(LRESULT(1)) }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if win::is_visible(self.bar.hwnd) { self.layout_bar(); }
+                self.strip.update();
                 self.tray.readd();
                 self.refresh(false);
                 None

@@ -72,6 +72,7 @@ fn run_overlay<'a>(
         palette: false,
         hot: None,
         hover_since: None,
+        armed: None,
         tooltip: false,
     };
     present(&mut session)?;
@@ -323,6 +324,9 @@ struct Session<'a> {
     palette: bool,
     hot: Option<Hot>,
     hover_since: Option<Instant>,
+    /// Copy / Save / Close pressed here: runs on release over the same button, so the release does
+    /// not land on the window under the overlay once it closes.
+    armed: Option<(usize, Button)>,
     tooltip: bool,
 }
 
@@ -404,10 +408,25 @@ impl Session<'_> {
                 }
             }
             Event::Move(point) => redraw = self.mouse_move(index, point),
-            Event::Up(point) => redraw = self.mouse_up(index, point),
+            Event::Up(point) => {
+                if let Some((monitor, button)) = self.armed.take() {
+                    unsafe { let _ = ReleaseCapture(); }
+                    if monitor == index && self.hit_button(index, point).is_some_and(|hot| hot.button == button) {
+                        if let Some(outcome) = self.button(button)? {
+                            return Ok(Some(outcome));
+                        }
+                    }
+                    redraw = true;
+                } else {
+                    redraw = self.mouse_up(index, point);
+                }
+            }
             Event::Down(point) => {
                 if let Some(button) = self.mouse_down(index, point) {
-                    if let Some(outcome) = self.button(button)? {
+                    if matches!(button, Button::Copy | Button::Save | Button::Close) {
+                        self.armed = Some((index, button));
+                        unsafe { let _ = SetCapture(self.screens[index].window.0); }
+                    } else if let Some(outcome) = self.button(button)? {
                         return Ok(Some(outcome));
                     }
                 }
