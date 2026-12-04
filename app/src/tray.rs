@@ -8,8 +8,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const UID: u32 = 1;
-/// Device icons use ids from here up (stable per device key while Glance runs).
-const DEVICE_UID: u32 = 100;
+/// Device icons use ids from here up: two per device (glyph, percentage), derived from the device key
+/// so Windows keeps each icon's place and "show on taskbar" choice across restarts.
+pub const DEVICE_UID: u32 = 100;
+
+fn device_uid(key: &str) -> u32 {
+    // FNV-1a: stable across runs and builds (std's hasher is not).
+    let mut h: u32 = 0x811C9DC5;
+    for b in key.bytes() { h = (h ^ b as u32).wrapping_mul(0x0100_0193); }
+    DEVICE_UID + (h % 30_000) * 2  // stays below 65536: tray callbacks carry the id in 16 bits
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum TrayFace { Logo, Number { value: u8, color: u32 }, Text { text: String, color: u32 } }
@@ -58,37 +66,43 @@ impl Slot {
     }
 }
 
-/// A device shown in the tray: glyph on top, percentage below.
+/// A device shown in the tray as two icons side by side: its glyph, then its percentage.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TrayDevice { pub key: String, pub icon: crate::gfx::Icon, pub text: String, pub color: u32, pub tip: String }
 
-pub struct Tray { hwnd: HWND, main: Slot, devices: Vec<(String, Slot)>, next_uid: u32 }
+pub struct Tray { hwnd: HWND, main: Slot, devices: Vec<(String, Slot, Slot)> }
 
 impl Tray {
-    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, main: Slot::new(UID), devices: Vec::new(), next_uid: DEVICE_UID } }
+    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, main: Slot::new(UID), devices: Vec::new() } }
 
     pub fn set(&mut self, face: &TrayFace, tip: &str) {
         let key = format!("{face:?}|{tip}|{}", crate::win::light_taskbar());
         self.main.set(self.hwnd, key, tip, || render(face));
     }
 
-    /// Shows one icon per device in `list` (in order) and removes the others.
+    /// Shows two icons per device in `list` (glyph, then percentage) and takes away the others.
     pub fn set_devices(&mut self, list: &[TrayDevice]) {
         let hwnd = self.hwnd;
         let light = crate::win::light_taskbar();
-        self.devices.retain_mut(|(k, slot)| {
+        self.devices.retain_mut(|(k, glyph, number)| {
             let keep = list.iter().any(|d| &d.key == k);
-            if !keep { slot.remove(hwnd); }
+            if !keep { glyph.remove(hwnd); number.remove(hwnd); }
             keep
         });
         for d in list {
-            let pos = match self.devices.iter().position(|(k, _)| k == &d.key) {
+            let pos = match self.devices.iter().position(|(k, _, _)| k == &d.key) {
                 Some(p) => p,
-                None => { self.devices.push((d.key.clone(), Slot::new(self.next_uid))); self.next_uid += 1; self.devices.len() - 1 }
+                None => {
+                    let uid = device_uid(&d.key);
+                    self.devices.push((d.key.clone(), Slot::new(uid), Slot::new(uid + 1)));
+                    self.devices.len() - 1
+                }
             };
-            let key = format!("{d:?}|{light}");
-            let dd = d.clone();
-            self.devices[pos].1.set(hwnd, key, &d.tip, move || render_device(&dd, light));
+            let fg = if light { 0x14171C } else { 0xFFFFFF };
+            let icon = d.icon;
+            self.devices[pos].1.set(hwnd, format!("{icon:?}|{}|{light}", d.tip), &d.tip, move || glyph_icon(icon, fg));
+            let (text, col) = (d.text.clone(), if d.color == 0 { fg } else { d.color });
+            self.devices[pos].2.set(hwnd, format!("{text}|{col}|{}", d.tip), &d.tip, move || text_icon(tray_size(), &text, col));
         }
     }
 
@@ -96,13 +110,13 @@ impl Tray {
     pub fn readd(&mut self) {
         self.main.added = false;
         self.main.last_key.clear();
-        for (_, s) in &mut self.devices { s.added = false; s.last_key.clear(); }
+        for (_, g, n) in &mut self.devices { for s in [g, n] { s.added = false; s.last_key.clear(); } }
     }
 
     pub fn remove(&mut self) {
         let hwnd = self.hwnd;
         self.main.remove(hwnd);
-        for (_, s) in &mut self.devices { s.remove(hwnd); }
+        for (_, g, n) in &mut self.devices { g.remove(hwnd); n.remove(hwnd); }
     }
 
     /// Screen rect of the icon (to anchor the panel), if the shell reports it.
@@ -114,13 +128,33 @@ impl Tray {
 
 impl Drop for Tray { fn drop(&mut self) { self.remove(); } }
 
-/// Device glyph in the top half, percentage in the bottom half, at the tray icon size.
-fn render_device(d: &TrayDevice, light: bool) -> HICON {
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi()) }.max(16);
-    match device_pixels(d, light, size) {
-        Some(argb) => make_icon(size, &argb),
-        None => render(&TrayFace::Text { text: d.text.clone(), color: d.color }),
+fn tray_size() -> i32 { unsafe { GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi()) }.max(16) }
+
+/// The device glyph filling the tray icon.
+fn glyph_icon(icon: crate::gfx::Icon, fg: u32) -> HICON {
+    let size = tray_size();
+    match glyph_pixels(icon, fg, size) { Some(argb) => make_icon(size, &argb), None => text_icon(size, "?", fg) }
+}
+
+fn glyph_pixels(icon: crate::gfx::Icon, fg: u32, size: i32) -> Option<Vec<u32>> {
+    let (c, bmp) = crate::gfx::Canvas::offscreen(size as u32)?;
+    let s = size as f32;
+    c.begin_transparent();
+    c.icon(icon, s / 2.0, s / 2.0, s * 0.95, fg);
+    if !c.end() { return None; }
+    drop(c);
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    unsafe {
+        use windows::Win32::Graphics::Imaging::*;
+        bmp.CopyPixels(std::ptr::null::<WICRect>(), (size * 4) as u32, &mut px).ok()?;
     }
+    // Premultiplied BGRA -> straight ARGB for the icon.
+    Some(px.chunks_exact(4).map(|p| {
+        let a = p[3] as u32;
+        if a == 0 { return 0; }
+        let un = |v: u8| ((v as u32 * 255 + a / 2) / a).min(255);
+        (a << 24) | (un(p[2]) << 16) | (un(p[1]) << 8) | un(p[0])
+    }).collect())
 }
 
 /// Straight-alpha ARGB pixels (top-down) of a device tray icon of `size` px.
@@ -284,5 +318,21 @@ fn text_icon(size: i32, text: &str, rgb: u32) -> HICON {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
         make_icon(size, &px)
+    }
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    /// Renders device glyph icons and writes %TEMP%\glance-glyph-<size>.argb for a visual check.
+    #[test]
+    fn glyph_fills_icon() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        for size in [16, 20, 24, 32] {
+            let px = super::glyph_pixels(crate::gfx::Icon::Mouse, 0xFFFFFF, size).expect("render");
+            let opaque = px.iter().filter(|p| *p >> 24 > 128).count();
+            assert!(opaque > (size * size / 12) as usize, "glyph too faint at {size}");
+            let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(std::env::temp_dir().join(format!("glance-glyph-{size}.argb")), bytes);
+        }
     }
 }

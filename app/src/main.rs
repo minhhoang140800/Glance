@@ -50,6 +50,14 @@ pub fn private_mb() -> f64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    // glance.exe --diag: writes controller diagnostics to the Desktop and opens them (Glance may keep running).
+    if args.iter().any(|a| a == "--diag") {
+        let desktop = std::env::var("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")).unwrap_or_default();
+        let file = desktop.join("glance-diag.txt");
+        let text = format!("Glance {}\r\n{}", env!("CARGO_PKG_VERSION"), glance_battery::probe().replace('\n', "\r\n"));
+        if std::fs::write(&file, text).is_ok() { let _ = std::process::Command::new("notepad.exe").arg(&file).spawn(); }
+        return;
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

@@ -60,7 +60,21 @@ pub fn shutdown() {
 
 static DRIVER_LOCK: Mutex<()> = Mutex::new(());
 
+/// Diagnostic text (HID collections and raw replies) for controllers that are not read yet.
+pub fn probe() -> String {
+    let _guard = DRIVER_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // SAFETY: Same ownership contract as glance_bh_poll_json.
+    let Some(text) = NonNull::new(unsafe { glance_bh_probe() }).map(PollJson) else {
+        return "probe failed".into();
+    };
+    // SAFETY: NUL-terminated string owned by `text`.
+    unsafe { CStr::from_ptr(text.0.as_ptr()) }.to_string_lossy().into_owned()
+}
+
 extern "C" {
+    fn glance_bh_probe() -> *mut c_char;
     fn glance_bh_poll_json() -> *mut c_char;
     fn glance_bh_free(json: *mut c_char);
     fn glance_bh_shutdown();

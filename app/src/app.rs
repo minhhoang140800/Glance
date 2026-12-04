@@ -360,16 +360,19 @@ impl App {
             let v = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "—".into() };
             tip += &format!("\n{} {}{}", d.name, v, if d.charging && !d.stale { " (charging)" } else { "" });
         }
-        // Devices chosen for the tray go to the taskbar strip: glyph and percentage side by side.
+        // Devices chosen for the tray get two tray icons side by side: glyph, then percentage.
         let mut list = Vec::new();
         for c in self.cfg.devices.iter().filter(|c| c.tray) {
             let Some(d) = snap.devices.iter().find(|d| d.key == c.key) else { continue };
-            let text = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "–".into() };
+            // The percentage icon has room for the digits only ("100" still fits).
+            let text = match (d.percent, &d.level_text) { (Some(p), _) => p.to_string(), (None, Some(t)) => t.chars().take(1).collect(), _ => "–".into() };
             let low = d.percent.map(|p| c.threshold > 0 && p <= c.threshold).unwrap_or(false);
             let color = if d.charging && !d.stale { gfx::MINT } else if low { gfx::ORANGE } else { 0 };
-            list.push(crate::taskstrip::StripItem { icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color });
+            let tip = format!("{} {}{}", d.name, match d.percent { Some(p) => format!("{p}%"), None => d.level_text.clone().unwrap_or_default() }, if d.charging && !d.stale { " (charging)" } else { "" });
+            list.push(crate::tray::TrayDevice { key: c.key.clone(), icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color, tip });
         }
-        self.strip.set(list);
+        // Real tray icons: the taskbar keeps room for them and hides them under full-screen apps.
+        self.tray.set_devices(&list);
         let face = TrayFace::Logo;
         self.tray.set(&face, &tip);
     }
@@ -1130,7 +1133,12 @@ impl App {
                         // The second click of a double click on the tray icon also reports a select: ignore it.
                         if self.last_dbl.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64) { self.click_toggle(); }
                     }
-                    WM_LBUTTONDBLCLK => { self.double_click(crate::settings::PAGE_GENERAL); self.last_dbl = Instant::now(); }
+                    WM_LBUTTONDBLCLK => {
+                        // HIWORD = icon id: a device icon opens the Devices page.
+                        let uid = ((lp.0 >> 16) & 0xFFFF) as u32;
+                        self.double_click(if uid >= crate::tray::DEVICE_UID { crate::settings::PAGE_DEVICES } else { crate::settings::PAGE_GENERAL });
+                        self.last_dbl = Instant::now();
+                    }
                     WM_CONTEXTMENU => self.tray_menu(),
                     _ => {}
                 }

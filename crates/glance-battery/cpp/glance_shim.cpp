@@ -67,3 +67,17 @@ extern "C" void glance_bh_shutdown(void) noexcept {
         // Never let a C++ exception cross the C ABI.
     }
 }
+
+std::wstring ProbeBigBigWon();  // drivers/bigbigwon.cpp
+
+/// Diagnostic text for gamepads the battery drivers do not read yet (UTF-8, free with glance_bh_free).
+extern "C" char* glance_bh_probe(void) noexcept {
+    try {
+        const auto text = WideToUtf8(ProbeBigBigWon());
+        auto* result = static_cast<char*>(std::malloc(text.size() + 1));
+        if (result) std::memcpy(result, text.c_str(), text.size() + 1);
+        return result;
+    } catch (...) {
+        return nullptr;
+    }
+}
