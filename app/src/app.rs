@@ -73,6 +73,10 @@ pub struct App {
     wm_taskbar_created: u32,
     last_hide: Instant,
     open_started: Option<Instant>,
+    /// The bar is hidden because the panel took its place (only one of the two is shown).
+    bar_swapped: bool,
+    /// Last processed cursor position per window, to ignore synthetic WM_MOUSEMOVE.
+    last_move: (HWND, (i32, i32)),
     deferred: Vec<Deferred>,
 }
 
@@ -143,6 +147,8 @@ pub fn run(shared: Arc<Shared>) {
         wm_taskbar_created: taskbar_created,
         last_hide: Instant::now() - Duration::from_secs(5),
         open_started: None,
+        bar_swapped: false,
+        last_move: (HWND::default(), (i32::MIN, i32::MIN)),
         deferred: Vec::new(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -325,13 +331,14 @@ impl App {
             v.actions.push(item);
         }
         v.update_dot = matches!(*self.update.lock().unwrap(), UpdateState::Available(_));
-        let size_changed = layout || views::panel_size(&v) != views::panel_size(&self.view) || views::bar_width(&v) != views::bar_width(&self.view);
+        // Re-place only the window whose size really changed: moving a window under the cursor makes
+        // Windows send WM_MOUSELEAVE, which would close an open tooltip on every value update.
+        let panel_changed = layout || views::panel_size(&v) != views::panel_size(&self.view);
+        let bar_changed = layout || views::bar_width(&v) != views::bar_width(&self.view);
         self.view = v;
         if cfg_changed { self.cfg.save(); }
-        if size_changed {
-            if win::is_visible(self.panel.hwnd) { self.layout_panel(false); }
-            if win::is_visible(self.bar.hwnd) { self.layout_bar(); }
-        }
+        if panel_changed && win::is_visible(self.panel.hwnd) { self.layout_panel(false); }
+        if bar_changed && win::is_visible(self.bar.hwnd) { self.layout_bar(); }
         win::invalidate(self.panel.hwnd);
         win::invalidate(self.bar.hwnd);
         self.update_tray(&snap);
@@ -422,7 +429,16 @@ impl App {
         if self.capturing { return; }
         self.open_started = Some(Instant::now());
         self.refresh(false);
+        // The bar and the panel never show together: the panel opens where the bar was.
+        let bar_rect = if win::is_visible(self.bar.hwnd) { Some(win::window_rect(self.bar.hwnd)) } else { None };
+        if bar_rect.is_some() { win::hide(self.bar.hwnd); self.bar_swapped = true; }
         self.layout_panel(true);
+        if let Some(b) = bar_rect {
+            let r = win::window_rect(self.panel.hwnd);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (x, y) = win::clamp_to_work(b.right - w, b.bottom - h, w, h);
+            win::place(self.panel.hwnd, x, y, w, h, true, false);
+        }
         unsafe {
             let _ = ShowWindow(self.panel.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.panel.hwnd);
@@ -437,6 +453,12 @@ impl App {
         win::hide(self.panel.hwnd);
         self.hide_tip();
         self.last_hide = Instant::now();
+        if self.bar_swapped {
+            self.bar_swapped = false;
+            if self.cfg.bar_visible && !self.fullscreen_hidden && !self.capturing {
+                unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
+            }
+        }
         self.update_demand();
     }
 
@@ -475,6 +497,7 @@ impl App {
     pub fn show_bar(&mut self, on: bool) {
         self.cfg.bar_visible = on;
         if on {
+            if win::is_visible(self.panel.hwnd) { self.hide_panel(); }
             self.refresh(false);
             self.layout_bar();
             unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
@@ -516,7 +539,7 @@ impl App {
             self.update_demand();
         } else if !should_hide && self.fullscreen_hidden {
             self.fullscreen_hidden = false;
-            unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
+            if !self.bar_swapped { unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); } }
             self.update_demand();
         }
         if full.is_none() && self.toast_data.is_none() && !self.pending_toasts.is_empty() {
@@ -666,6 +689,10 @@ impl App {
         }
         if self.toast_data.is_some() { unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); } }
         if self.panel_before_capture { self.show_panel(); }
+        else if self.cfg.bar_visible && !self.fullscreen_hidden && !win::is_visible(self.bar.hwnd) {
+            unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); }
+            self.update_demand();
+        }
     }
 
     fn run_action(&mut self, i: usize) {
@@ -880,6 +907,15 @@ impl App {
             WM_NCHITTEST if hwnd == self.tip.hwnd => Some(LRESULT(HTTRANSPARENT as isize)),
             WM_MOUSEMOVE => { self.mouse_move(hwnd, lp); Some(LRESULT(0)) }
             WM_MOUSELEAVE => {
+                // Spurious leave (window moved or resized under a still cursor): keep hover and tooltip.
+                let (cx, cy) = win::cursor();
+                let r = win::window_rect(hwnd);
+                if cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom {
+                    if let Some(s) = self.surface_mut(hwnd) { s.tracking = false; }
+                    win::track_leave(hwnd);
+                    if let Some(s) = self.surface_mut(hwnd) { s.tracking = true; }
+                    return Some(LRESULT(0));
+                }
                 if let Some(s) = self.surface_mut(hwnd) { s.tracking = false; s.hover = Id::None; }
                 win::invalidate(hwnd);
                 if self.tip_owner.0 == hwnd { self.hide_tip(); }
@@ -954,6 +990,12 @@ impl App {
 
     fn mouse_move(&mut self, hwnd: HWND, lp: LPARAM) {
         let (x, y) = win::lparam_xy(lp);
+        // Windows re-sends WM_MOUSEMOVE when a window moves or resizes under a still cursor (values
+        // updating every second). Those must not change the hover or close the tooltip.
+        let screen = win::cursor();
+        let dragging = self.surface(hwnd).map(|s| s.drag.is_some()).unwrap_or(false);
+        if !dragging && self.last_move == (hwnd, screen) { return; }
+        self.last_move = (hwnd, screen);
         let mut new_hover = Id::None;
         let mut moved_to = None;
         if let Some(s) = self.surface_mut(hwnd) {
