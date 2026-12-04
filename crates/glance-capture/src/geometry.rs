@@ -151,9 +151,9 @@ pub struct Layout {
 impl Layout {
     pub fn new(r: Rect, screen: Rect, dpi: f32) -> Self {
         let px = |n: f32| (n * dpi).round().max(1.0) as i32;
-        let padding = px(4.0).min(screen.height() / 32).min(screen.width() / 16);
+        let padding = px(3.0).min(screen.height() / 32).min(screen.width() / 16);
         let gap = px(10.0);
-        let button = px(34.0)
+        let button = px(24.0) // 30% smaller than the first design (34)
             .min((screen.height() - 4 * padding) / (TOOL_COUNT + 1))
             .min((screen.width() - 4 * padding) / 4)
             .max(1);

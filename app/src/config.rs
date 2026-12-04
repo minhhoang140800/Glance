@@ -33,11 +33,15 @@ pub struct DeviceCfg {
     pub bar: bool,
     /// Low-battery threshold in percent, 0 = no notification.
     pub threshold: u8,
+    /// Own icon in the notification area (device glyph over its percentage).
+    pub tray: bool,
+    /// Icon chosen by the user (a kind name such as "gamepad"); None = from the device kind.
+    pub icon: Option<String>,
 }
 
 impl Default for DeviceCfg {
     fn default() -> Self {
-        DeviceCfg { key: String::new(), name: String::new(), kind: "other".into(), panel: true, bar: false, threshold: 20 }
+        DeviceCfg { key: String::new(), name: String::new(), kind: "other".into(), panel: true, bar: false, threshold: 20, tray: false, icon: None }
     }
 }
 
@@ -215,6 +219,10 @@ impl Config {
         let mut keys = Vec::new();
         self.devices.retain(|d| { let fresh = !d.key.is_empty() && !keys.contains(&d.key); keys.push(d.key.clone()); fresh });
         for d in &mut self.devices { d.threshold = d.threshold.min(90); }
+        // 0.1.x kept a single tray device.
+        if let Some(k) = self.tray_device.take() {
+            if let Some(d) = self.devices.iter_mut().find(|d| d.key == k) { d.tray = true; }
+        }
         self.actions.truncate(24);
     }
 

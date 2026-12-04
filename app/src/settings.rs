@@ -52,6 +52,7 @@ enum Cmd {
     DevBar(usize),
     DevThreshold(usize, i32),
     DevTray(usize),
+    DevIcon(usize),
     DevMove(usize, bool),
     DevForget(usize),
     NewDevices,
@@ -61,11 +62,11 @@ enum Cmd {
     ActEdit(usize),
     Add(u8),
     EditorSave,
+    Row(u8, usize),
     EditorCancel,
     CheckUpdates,
     InstallUpdate,
     AutoUpdate,
-    OpenUrl(String),
     OpenLogs,
 }
 
@@ -78,6 +79,9 @@ pub struct Settings {
     content_h: f32,
     cmds: Vec<Cmd>,
     capturing_key: Option<bool>,
+    /// Row cards drawn last frame: (list, index, rect) for drag-to-reorder.
+    rows: Vec<(u8, usize, R)>,
+    row_drag: Option<RowDrag>,
     message: Option<(String, bool)>,
     editor: Option<Editor>,
     autostart: Option<bool>,
@@ -92,7 +96,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, message: None, editor: None, autostart: crate::elevate::autostart_enabled() }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, autostart: crate::elevate::autostart_enabled() }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -107,7 +111,8 @@ impl Settings {
             let s = m.dpi / 96.0;
             let mut rc = RECT { left: 0, top: 0, right: (W * s) as i32, bottom: (H * s) as i32 };
             unsafe { let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, false, WS_EX_APPWINDOW, m.dpi as u32); }
-            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            // Small or high-DPI screens: never taller or wider than the work area (content scrolls).
+            let (w, h) = ((rc.right - rc.left).min(m.work.right - m.work.left), (rc.bottom - rc.top).min(m.work.bottom - m.work.top));
             let x = (m.work.left + m.work.right - w) / 2;
             let y = (m.work.top + m.work.bottom - h) / 2;
             unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER); }
@@ -273,6 +278,8 @@ fn paint(app: &mut App) {
     let message = st.message.clone();
     let autostart = st.autostart;
     let editor_open = st.editor.is_some();
+    let drag = st.row_drag.filter(|d| d.active);
+    let mut rows: Vec<(u8, usize, R)> = Vec::new();
     let mut editor_rects = None;
     let content_h;
     {
@@ -291,8 +298,6 @@ fn paint(app: &mut App) {
             if i == PAGE_ABOUT && matches!(update, UpdateState::Available(_)) { x.c.circle(r.right() - 14.0, r.cy(), 3.5, MINT, 0.0, true); }
             x.hits.push(Hit { id, r, tip: String::new(), focusable: true });
         }
-        let vx = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        x.c.text(&vx, R::new(24.0, H - 40.0, NAV_W - 30.0, 24.0), Font::Small, MUTED, Align::Left);
 
         // Content
         let cx = NAV_W + 28.0;
@@ -304,7 +309,7 @@ fn paint(app: &mut App) {
         match page {
             PAGE_GENERAL => {
                 x.heading(cx, y, "General"); y += 44.0;
-                x.label(cx, y, cw - 60.0, "Start Glance when I sign in", "Runs as administrator for the temperature sensors, with no UAC prompt");
+                x.label(cx, y, cw - 60.0, "Start Glance when I sign in", "");
                 match autostart {
                     Some(on) => x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::Autostart, ""),
                     None => { x.c.text("Not installed", R::new(cx + cw - 120.0, y, 120.0, ROW), Font::Small, MUTED, Align::Right); }
@@ -322,7 +327,7 @@ fn paint(app: &mut App) {
                     y += ROW;
                 }
                 if hotkey_errors.iter().any(|e| e.starts_with("Print Screen")) {
-                    x.label(cx, y, cw - 140.0, "Print Screen opens Snipping Tool", "Let Glance use the key (turns off the Windows option for this user)");
+                    x.label(cx, y, cw - 140.0, "Print Screen opens Snipping Tool", "");
                     x.button(R::new(cx + cw - 120.0, y + 9.0, 120.0, 30.0), "Use for Glance", Cmd::FixPrintScreen, true, "");
                     y += ROW;
                 }
@@ -341,68 +346,60 @@ fn paint(app: &mut App) {
                     x.hits.push(Hit { id, r, tip: (*name).into(), focusable: true });
                 }
                 y += ROW;
-                x.label(cx, y, cw - 60.0, "Hide the bar when an app is full screen", "Games, videos and presentations");
+                x.label(cx, y, cw - 60.0, "Hide the bar when an app is full screen", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.hide_on_fullscreen, Cmd::FullscreenHide, "");
-                y += ROW + 8.0; x.divider(cx, y, cw); y += 8.0;
-                let admin = crate::elevate::is_elevated();
-                x.label(cx, y, cw, "Administrator rights", if admin { "Yes: CPU temperature and every battery driver are available" } else { "No: start Glance from the Start menu after installing to enable CPU temperature" });
                 y += ROW;
             }
             PAGE_PANEL => {
                 x.heading(cx, y, "Panel & bar"); y += 44.0;
-                x.label(cx, y, cw - 60.0, "Show compact bar", "Small always-on-top strip; drag it next to the taskbar or a screen edge");
+                x.label(cx, y, cw - 60.0, "Show compact bar", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.bar_visible, Cmd::ToggleBar, "");
                 y += ROW;
-                x.label(cx, y, cw - 60.0, "Pin panel on top", "Keep the panel open when clicking elsewhere");
+                x.label(cx, y, cw - 60.0, "Pin panel on top", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.pinned, Cmd::TogglePin, "");
                 y += ROW + 12.0;
                 x.c.text("Metrics", R::new(cx, y, 200.0, 24.0), Font::Small, MUTED, Align::Left);
                 x.c.text("Panel", R::new(cx + cw - 196.0, y, 50.0, 24.0), Font::Small, MUTED, Align::Center);
                 x.c.text("Bar", R::new(cx + cw - 140.0, y, 50.0, 24.0), Font::Small, MUTED, Align::Center);
                 y += 26.0;
-                let n = cfg.metrics.len();
                 for (i, m) in cfg.metrics.iter().enumerate() {
                     let card = R::new(cx, y, cw, 44.0);
-                    x.c.fill(card, 9.0, CARD);
+                    row_card(&mut x, &mut rows, drag, 0, i, card);
                     let item = views::metric_item(m.kind, &snap);
                     x.c.icon(item.icon, cx + 24.0, card.cy(), 20.0, TEXT);
                     x.c.text(m.kind.label(), R::new(cx + 46.0, y, 200.0, 44.0), Font::Label, TEXT, Align::Left);
                     x.c.text(&item.value, R::new(cx + cw - 300.0, y, 100.0, 44.0), Font::Label, MUTED, Align::Right);
                     x.check(cx + cw - 180.0, card.cy(), m.panel, Cmd::MetricPanel(i), "Show in panel");
                     x.check(cx + cw - 124.0, card.cy(), m.bar, Cmd::MetricBar(i), "Show in bar");
-                    x.icon_button(R::new(cx + cw - 72.0, y + 7.0, 30.0, 30.0), Icon::Up, Cmd::MetricMove(i, true), "Move up", i > 0);
-                    x.icon_button(R::new(cx + cw - 38.0, y + 7.0, 30.0, 30.0), Icon::Down, Cmd::MetricMove(i, false), "Move down", i + 1 < n);
                     y += 50.0;
-                }
-                if !crate::elevate::is_elevated() || snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) {
-                    y += 6.0;
-                    let why = if snap.cpu_temp_src == Some(glance_sensors::TempSource::NeedsDriver) { "CPU temperature needs the PawnIO driver. Run the Glance installer again to add it." } else { "CPU temperature needs administrator rights." };
-                    x.c.text(why, R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
-                    y += 24.0;
                 }
             }
             PAGE_DEVICES => {
                 x.heading(cx, y, "Devices"); y += 44.0;
-                x.label(cx, y, cw - 160.0, "Wireless device batteries", "Read with the BatteryHub drivers every minute");
+                x.label(cx, y, cw - 160.0, "Wireless device batteries", "");
                 x.button(R::new(cx + cw - 100.0, y + 9.0, 100.0, 30.0), "Scan now", Cmd::Rescan, false, "");
                 y += ROW;
                 x.label(cx, y, cw - 60.0, "Show new devices automatically", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.show_new_devices, Cmd::NewDevices, "");
                 y += ROW + 8.0;
                 if cfg.devices.is_empty() {
-                    let t = if snap.battery_ready { "No wireless devices found yet. Turn a device on, then press Scan now." } else { "Looking for wireless devices…" };
+                    let t = if snap.battery_ready { "No devices found" } else { "Scanning…" };
                     x.c.text(t, R::new(cx, y, cw, 30.0), Font::Label, MUTED, Align::Left);
                     y += 34.0;
                 } else {
                     let cols = [("Panel", cw - 300.0), ("Bar", cw - 252.0), ("Alert below", cw - 196.0), ("Tray", cw - 108.0)];
                     for (t, off) in cols { x.c.text(t, R::new(cx + off - 14.0, y, 76.0, 20.0), Font::Small, MUTED, if t == "Alert below" { Align::Center } else { Align::Left }); }
                     y += 22.0;
-                    let n = cfg.devices.len();
                     for (i, d) in cfg.devices.iter().enumerate() {
                         let card = R::new(cx, y, cw, 52.0);
-                        x.c.fill(card, 9.0, CARD);
+                        row_card(&mut x, &mut rows, drag, 1, i, card);
                         let live = snap.devices.iter().find(|s| s.key == d.key);
-                        x.c.icon(Icon::for_kind(&d.kind), cx + 24.0, card.cy(), 20.0, TEXT);
+                        // Click the device icon to pick another one (cycles through the set).
+                        let icon_id = x.id(Cmd::DevIcon(i));
+                        let ir = R::new(cx + 8.0, card.cy() - 16.0, 32.0, 32.0);
+                        if x.hot(icon_id) { x.c.fill(ir, 7.0, CARD_HOVER); }
+                        x.c.icon(Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), ir.cx(), ir.cy(), 20.0, TEXT);
+                        x.hits.push(Hit { id: icon_id, r: ir, tip: "Change icon".into(), focusable: true });
                         let name = if d.name.is_empty() { d.key.clone() } else { d.name.clone() };
                         let sub = match live {
                             Some(v) => { let it = views::device_item(v, d.threshold); format!("{}{}", it.value, if v.stale { " · last read" } else if v.charging { " · charging" } else { "" }) }
@@ -418,14 +415,7 @@ fn paint(app: &mut App) {
                         let t = if d.threshold == 0 { "Off".to_string() } else { format!("{}%", d.threshold) };
                         x.c.text(&t, R::new(sx + 26.0, y, 44.0, 52.0), Font::Label, if d.threshold == 0 { MUTED } else { TEXT }, Align::Center);
                         x.icon_button(R::new(sx + 70.0, y + 12.0, 26.0, 28.0), Icon::Up, Cmd::DevThreshold(i, 5), "Raise threshold", d.threshold < 90);
-                        let is_tray = cfg.tray_device.as_deref() == Some(d.key.as_str());
-                        let id = x.id(Cmd::DevTray(i));
-                        let rr = R::new(cx + cw - 108.0, card.cy() - 9.0, 18.0, 18.0);
-                        x.c.circle(rr.cx(), rr.cy(), 8.5, if is_tray { MINT } else if x.hot(id) { MUTED } else { 0x4A515C }, 1.5, false);
-                        if is_tray { x.c.circle(rr.cx(), rr.cy(), 4.5, MINT, 0.0, true); }
-                        x.hits.push(Hit { id, r: rr.inset(-6.0), tip: "Show this percentage in the tray".into(), focusable: true });
-                        x.icon_button(R::new(cx + cw - 80.0, y + 11.0, 26.0, 30.0), Icon::Up, Cmd::DevMove(i, true), "Move up", i > 0);
-                        x.icon_button(R::new(cx + cw - 54.0, y + 11.0, 26.0, 30.0), Icon::Down, Cmd::DevMove(i, false), "Move down", i + 1 < n);
+                        x.check(cx + cw - 108.0, card.cy(), d.tray, Cmd::DevTray(i), "Show in tray");
                         x.icon_button(R::new(cx + cw - 28.0, y + 11.0, 26.0, 30.0), Icon::Trash, Cmd::DevForget(i), "Forget device", true);
                         y += 58.0;
                     }
@@ -433,8 +423,6 @@ fn paint(app: &mut App) {
             }
             PAGE_ACTIONS => {
                 x.heading(cx, y, "Actions"); y += 44.0;
-                x.c.text("Panel buttons. Text and image snippets copy to the clipboard when clicked.", R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
-                y += 30.0;
                 let adds: [(u8, Icon, &str); 8] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play"), (6, Icon::Next, "Next"), (7, Icon::Capture, "Capture")];
                 let bw = (cw - 7.0 * 8.0) / 8.0;
                 for (i, (k, icon, name)) in adds.iter().enumerate() {
@@ -451,7 +439,7 @@ fn paint(app: &mut App) {
                     let card = R::new(cx, y, cw, 200.0);
                     x.c.fill(card, 10.0, CARD);
                     x.c.stroke(card, 10.0, MINT, 1.0);
-                    x.c.text("Label (optional)", R::new(cx + 14.0, y + 8.0, 200.0, 20.0), Font::Small, MUTED, Align::Left);
+                    x.c.text("Label", R::new(cx + 14.0, y + 8.0, 200.0, 20.0), Font::Small, MUTED, Align::Left);
                     let lr = R::new(cx + 14.0, y + 30.0, cw - 28.0, 26.0);
                     x.c.text("Text to copy", R::new(cx + 14.0, y + 62.0, 200.0, 20.0), Font::Small, MUTED, Align::Left);
                     let tr = R::new(cx + 14.0, y + 84.0, cw - 28.0, 70.0);
@@ -462,10 +450,9 @@ fn paint(app: &mut App) {
                     x.button(R::new(cx + cw - 100.0, y + 162.0, 86.0, 30.0), "Save", Cmd::EditorSave, true, "");
                     y += 212.0;
                 }
-                let n = cfg.actions.len();
                 for (i, a) in cfg.actions.iter().enumerate() {
                     let card = R::new(cx, y, cw, 50.0);
-                    x.c.fill(card, 9.0, CARD);
+                    row_card(&mut x, &mut rows, drag, 2, i, card);
                     let (icon, sub) = match a {
                         Action::App { path, .. } => (Icon::Apps, path.clone()),
                         Action::Folder { path, .. } => (Icon::Folder, if path.is_empty() { "No folder chosen".into() } else { path.clone() }),
@@ -481,8 +468,6 @@ fn paint(app: &mut App) {
                     x.c.text(&crate::config::short(&sub, 64), R::new(cx + 46.0, y + 25.0, cw - 200.0, 18.0), Font::Small, MUTED, Align::Left);
                     let editable = matches!(a, Action::App { .. } | Action::Folder { .. } | Action::Text { .. } | Action::Image { .. });
                     if editable { x.button(R::new(cx + cw - 160.0, y + 10.0, 60.0, 30.0), "Edit", Cmd::ActEdit(i), false, ""); }
-                    x.icon_button(R::new(cx + cw - 94.0, y + 10.0, 28.0, 30.0), Icon::Up, Cmd::ActMove(i, true), "Move left", i > 0);
-                    x.icon_button(R::new(cx + cw - 64.0, y + 10.0, 28.0, 30.0), Icon::Down, Cmd::ActMove(i, false), "Move right", i + 1 < n);
                     x.icon_button(R::new(cx + cw - 32.0, y + 10.0, 28.0, 30.0), Icon::Trash, Cmd::ActRemove(i), "Remove", true);
                     y += 56.0;
                 }
@@ -494,12 +479,12 @@ fn paint(app: &mut App) {
                 x.c.text(&format!("Version {}", env!("CARGO_PKG_VERSION")), R::new(cx + 56.0, y + 28.0, 300.0, 20.0), Font::Small, MUTED, Align::Left);
                 y += 70.0;
                 let (title, sub): (String, String) = match &update {
-                    UpdateState::Idle => ("Updates".into(), "Check GitHub for a newer version".into()),
+                    UpdateState::Idle => ("Updates".into(), String::new()),
                     UpdateState::Checking => ("Checking for updates…".into(), String::new()),
                     UpdateState::UpToDate => ("Glance is up to date".into(), String::new()),
-                    UpdateState::Available(r) => (format!("Glance {} is available", r.version), "Downloads the installer and restarts Glance. Settings are kept.".into()),
+                    UpdateState::Available(r) => (format!("Glance {} is available", r.version), String::new()),
                     UpdateState::Downloading(d, t) => ("Downloading update…".into(), match t { Some(t) if *t > 0 => format!("{}% of {:.1} MB", d * 100 / t, *t as f64 / 1e6), _ => format!("{:.1} MB", *d as f64 / 1e6) }),
-                    UpdateState::Installing => ("Installing…".into(), "Glance restarts when the installer finishes".into()),
+                    UpdateState::Installing => ("Installing…".into(), String::new()),
                     UpdateState::Error(e) => ("Update check failed".into(), crate::config::short(e, 70)),
                 };
                 x.label(cx, y, cw - 170.0, &title, &sub);
@@ -514,19 +499,20 @@ fn paint(app: &mut App) {
                     x.c.fill(R::new(r.x, r.y, r.w * (*d as f32 / (*t).max(1) as f32).min(1.0), 4.0), 2.0, MINT);
                 }
                 y += ROW + 12.0;
-                x.label(cx, y, cw - 60.0, "Check for updates automatically", "Once a day, from GitHub Releases");
+                x.label(cx, y, cw - 60.0, "Check for updates automatically", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.auto_update_check, Cmd::AutoUpdate, "");
                 y += ROW + 8.0; x.divider(cx, y, cw); y += 14.0;
-                x.button(R::new(cx, y, 150.0, 30.0), "GitHub page", Cmd::OpenUrl(format!("https://github.com/{}", glance_update::REPO)), false, "");
-                x.button(R::new(cx + 160.0, y, 150.0, 30.0), "Open log folder", Cmd::OpenLogs, false, "");
+                x.button(R::new(cx, y, 150.0, 30.0), "Open log folder", Cmd::OpenLogs, false, "");
                 y += 48.0;
-                for l in ["Free and open source, GPL-3.0.", "Battery drivers: BatteryHub by krisgfx (GPL-3.0).", "CPU temperature: PawnIO driver by namazso."] {
-                    x.c.text(l, R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
-                    y += 20.0;
-                }
             }
         }
         content_h = y - start + 30.0;
+        if let Some(d) = drag {
+            let same: Vec<R> = rows.iter().filter(|(l, i, _)| *l == d.list && *i != d.from).map(|(_, _, r)| *r).collect();
+            let at = drop_index(&rows, &d);
+            let line_y = if same.is_empty() { None } else if at == 0 { Some(same[0].y - 3.0) } else { Some(same[at - 1].bottom() + 3.0) };
+            if let Some(ly) = line_y { x.c.fill(R::new(cx, ly - 1.0, cw, 2.0), 1.0, MINT); }
+        }
         x.c.pop_clip();
         if let Some((m, warn)) = &message {
             let r = R::new(NAV_W + 20.0, H - 50.0, W - NAV_W - 40.0, 36.0);
@@ -542,8 +528,19 @@ fn paint(app: &mut App) {
     st.surface.keep_focus(focus);
     st.cmds = cmds;
     st.content_h = content_h;
+    st.rows = rows;
     if let Some((l, t)) = editor_rects { st.place_editor(l, t); }
     unsafe { let _ = EndPaint(hwnd, &ps); }
+}
+
+/// Card background of a reorderable row; the whole card is a drag handle (controls on it win).
+fn row_card(x: &mut Ctx, rows: &mut Vec<(u8, usize, R)>, drag: Option<RowDrag>, list: u8, i: usize, card: R) {
+    let dragged = drag.map(|d| d.list == list && d.from == i).unwrap_or(false);
+    x.c.fill(card, 9.0, if dragged { CARD_HOVER } else { CARD });
+    if dragged { x.c.stroke(card, 9.0, MINT, 1.5); }
+    let id = x.id(Cmd::Row(list, i));
+    x.hits.push(Hit { id, r: card, tip: String::new(), focusable: false });
+    rows.push((list, i, card));
 }
 
 fn focus_index(hits: &[Hit], focus: Id) -> Option<usize> { if focus == Id::None { None } else { hits.iter().position(|h| h.id == focus) } }
@@ -576,6 +573,11 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         WM_MOUSEMOVE => {
             if !st.surface.tracking { win::track_leave(hwnd); st.surface.tracking = true; }
             let (x, y) = win::lparam_xy(lp);
+            if let Some(d) = st.row_drag.as_mut() {
+                d.y = y as f32 / (win::dpi_of(hwnd) / 96.0);
+                if (d.y - d.start_y).abs() > 4.0 { d.active = true; }
+                if d.active { win::invalidate(hwnd); return Some(LRESULT(0)); }
+            }
             let id = st.surface.id_at(x, y);
             if id != st.surface.hover { st.surface.hover = id; win::invalidate(hwnd); }
             Some(LRESULT(0))
@@ -583,7 +585,10 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         WM_MOUSELEAVE => { st.surface.tracking = false; st.surface.hover = Id::None; win::invalidate(hwnd); Some(LRESULT(0)) }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-            let max = (st.content_h - H + 10.0).max(0.0);
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+            let client_h = rc.bottom as f32 / (win::dpi_of(hwnd) / 96.0);
+            let max = (st.content_h - client_h + 10.0).max(0.0);
             st.scroll = (st.scroll - delta / 120.0 * 48.0).clamp(0.0, max);
             win::invalidate(hwnd);
             Some(LRESULT(0))
@@ -591,10 +596,27 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         WM_LBUTTONDOWN => {
             let (x, y) = win::lparam_xy(lp);
             st.surface.pressed = st.surface.id_at(x, y);
+            if let Id::S(n) = st.surface.pressed {
+                if let Some(Cmd::Row(list, from)) = st.cmds.get(n as usize).cloned() {
+                    let yd = y as f32 / (win::dpi_of(hwnd) / 96.0);
+                    st.row_drag = Some(RowDrag { list, from, start_y: yd, y: yd, active: false });
+                    unsafe { SetCapture(hwnd); }
+                }
+            }
             unsafe { let _ = SetFocus(Some(hwnd)); }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
+            if let Some(d) = st.row_drag.take() {
+                unsafe { let _ = ReleaseCapture(); }
+                st.surface.pressed = Id::None;
+                if d.active {
+                    let to = drop_index(&st.rows, &d);
+                    reorder(app, d, to);
+                }
+                win::invalidate(hwnd);
+                return Some(LRESULT(0));
+            }
             let (x, y) = win::lparam_xy(lp);
             let id = st.surface.id_at(x, y);
             if id == st.surface.pressed {
@@ -696,6 +718,7 @@ fn run(app: &mut App, cmd: Cmd) {
     let hwnd = match app.settings.as_ref() { Some(s) => s.surface.hwnd, None => return };
     let mut changed = true;
     let mut message: Option<(String, bool)> = None;
+    let cmd_kind = if matches!(cmd, Cmd::ActMove(..) | Cmd::ActRemove(_) | Cmd::DevMove(..) | Cmd::DevForget(_) | Cmd::MetricMove(..)) { ListEdit::Yes } else { ListEdit::No };
     match cmd {
         Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); } s.page = p; s.scroll = 0.0; s.message = None; } changed = false; }
         Cmd::Autostart => {
@@ -703,12 +726,13 @@ fn run(app: &mut App, cmd: Cmd) {
             if crate::elevate::set_autostart(!cur) {
                 if let Some(s) = app.settings.as_mut() { s.autostart = Some(!cur); }
             } else {
-                message = Some(("Could not change the sign-in task. Run Glance as administrator.".into(), true));
+                message = Some(("Could not change the sign-in task".into(), true));
             }
             changed = false;
         }
         Cmd::ChangeHotkey(capture) => {
             unsafe { let _ = UnregisterHotKey(Some(app.main), 1); let _ = UnregisterHotKey(Some(app.main), 2); }
+            crate::keyhook::uninstall();
             if let Some(s) = app.settings.as_mut() { s.capturing_key = Some(capture); s.message = None; }
             unsafe { let _ = SetFocus(Some(hwnd)); }
             changed = false;
@@ -719,7 +743,7 @@ fn run(app: &mut App, cmd: Cmd) {
             message = Some(if ok && !app.hotkey_errors.iter().any(|e| e.starts_with("Print Screen")) {
                 ("Print Screen now opens Glance capture".into(), false)
             } else if ok {
-                ("Windows option turned off. Sign out and back in if Print Screen still opens Snipping Tool.".into(), true)
+                ("Sign out and back in to apply".into(), true)
             } else {
                 ("Could not change the Windows option".into(), true)
             });
@@ -733,7 +757,7 @@ fn run(app: &mut App, cmd: Cmd) {
             changed = false;
         }
         Cmd::Pen(c) => app.cfg.pen_color = c,
-        Cmd::FullscreenHide => app.cfg.hide_on_fullscreen = !app.cfg.hide_on_fullscreen,
+        Cmd::FullscreenHide => app.cfg.hide_on_fullscreen = !app.cfg.hide_on_fullscreen, // applied by the 1 s check
         Cmd::MetricPanel(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.panel = !m.panel; } }
         Cmd::MetricBar(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.bar = !m.bar; } }
         Cmd::MetricMove(i, up) => swap(&mut app.cfg.metrics, i, up),
@@ -748,15 +772,18 @@ fn run(app: &mut App, cmd: Cmd) {
                 app.cfg.alerts_fired.retain(|k| k != &key);
             }
         }
-        Cmd::DevTray(i) => {
-            let key = app.cfg.devices.get(i).map(|d| d.key.clone());
-            app.cfg.tray_device = if app.cfg.tray_device == key { None } else { key };
+        Cmd::DevTray(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.tray = !d.tray; } }
+        Cmd::DevIcon(i) => {
+            if let Some(d) = app.cfg.devices.get_mut(i) {
+                let cur = d.icon.clone().unwrap_or_else(|| d.kind.clone());
+                let pos = DEVICE_ICONS.iter().position(|k| *k == cur).map(|p| p + 1).unwrap_or(0);
+                d.icon = Some(DEVICE_ICONS[pos % DEVICE_ICONS.len()].to_string());
+            }
         }
         Cmd::DevMove(i, up) => swap(&mut app.cfg.devices, i, up),
         Cmd::DevForget(i) => {
             if i < app.cfg.devices.len() {
                 let d = app.cfg.devices.remove(i);
-                if app.cfg.tray_device.as_deref() == Some(d.key.as_str()) { app.cfg.tray_device = None; }
                 app.shared.snap.lock().unwrap().devices.retain(|v| v.key != d.key || !v.stale);
             }
         }
@@ -814,16 +841,44 @@ fn run(app: &mut App, cmd: Cmd) {
                 }
             }
         }
+        Cmd::Row(..) => { changed = false; }
         Cmd::EditorCancel => { if let Some(s) = app.settings.as_mut() { s.close_editor(); } changed = false; }
         Cmd::CheckUpdates => { app.check_updates(true); changed = false; }
         Cmd::InstallUpdate => { app.install_update(); changed = false; }
         Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
-        Cmd::OpenUrl(u) => { let _ = crate::actions::open(&u); changed = false; }
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
+    }
+    if matches!(cmd_kind, ListEdit::Yes) {
+        if let Some(s) = app.settings.as_mut() { s.close_editor(); s.surface.focus = None; }
     }
     if let Some(m) = message { set_message(app, m.0, m.1); }
     if changed { after_change(app); }
     win::invalidate(hwnd);
+}
+
+enum ListEdit { Yes, No }
+
+/// Reordering by dragging a row: list 0 metrics, 1 devices, 2 actions.
+#[derive(Clone, Copy, Debug)]
+struct RowDrag { list: u8, from: usize, start_y: f32, y: f32, active: bool }
+
+/// Index the dragged row lands on: rows (other than `from`) whose centre is above the cursor.
+fn drop_index(rows: &[(u8, usize, R)], d: &RowDrag) -> usize {
+    rows.iter().filter(|(l, i, r)| *l == d.list && *i != d.from && r.cy() < d.y).count()
+}
+
+fn shift<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from < v.len() { let x = v.remove(from); let to = to.min(v.len()); v.insert(to, x); }
+}
+
+fn reorder(app: &mut App, d: RowDrag, to: usize) {
+    match d.list {
+        0 => shift(&mut app.cfg.metrics, d.from, to),
+        1 => shift(&mut app.cfg.devices, d.from, to),
+        _ => shift(&mut app.cfg.actions, d.from, to),
+    }
+    if let Some(s) = app.settings.as_mut() { s.close_editor(); s.surface.focus = None; }
+    after_change(app);
 }
 
 fn set_message(app: &mut App, m: String, warn: bool) {

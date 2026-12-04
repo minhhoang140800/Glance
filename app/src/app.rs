@@ -194,15 +194,10 @@ impl App {
                 _ => {}
             }
         }
-        if !self.cfg.welcomed {
-            self.cfg.welcomed = true;
-            self.cfg.save();
-            let line = format!("{} opens the panel · {} captures", self.cfg.panel_hotkey.text(), self.cfg.capture_hotkey.text());
-            self.push_toast(Toast { kind: ToastKind::Info, title: "Glance is in the tray".into(), line });
-        }
+        self.cfg.welcomed = true;
         if !self.hotkey_errors.is_empty() {
             let line = self.hotkey_errors.join(", ");
-            self.push_toast(Toast { kind: ToastKind::Warning, title: "Shortcut unavailable".into(), line: format!("{line} · change it in Settings") });
+            self.push_toast(Toast { kind: ToastKind::Warning, title: "Shortcut unavailable".into(), line: line.clone() });
         }
     }
 
@@ -305,7 +300,8 @@ impl App {
             if t.bar { v.bar_metrics.push(item); }
         }
         for (d, panel, bar, threshold) in views::ordered_devices(&self.cfg, &snap) {
-            let item = views::device_item(d, threshold);
+            let mut item = views::device_item(d, threshold);
+            item.icon = views::device_icon(&self.cfg, &d.key, &d.kind);
             if panel { v.devices.push(item.clone()); }
             if bar { v.bar_devices.push(item); }
         }
@@ -352,16 +348,18 @@ impl App {
             let v = match (d.percent, &d.level_text) { (Some(p), _) => format!("{p}%"), (None, Some(t)) => t.clone(), _ => "—".into() };
             tip += &format!("\n{} {}{}", d.name, v, if d.charging && !d.stale { " (charging)" } else { "" });
         }
-        let mut face = TrayFace::Logo;
-        if let Some(key) = &self.cfg.tray_device {
-            if let Some(d) = snap.devices.iter().find(|d| &d.key == key) {
-                let threshold = self.cfg.device(key).map(|c| c.threshold).unwrap_or(20);
-                if let Some(p) = d.percent {
-                    let color = if d.charging && !d.stale { gfx::MINT } else if threshold > 0 && p <= threshold { gfx::ORANGE } else { 0 };
-                    face = TrayFace::Number { value: p, color };
-                }
-            }
+        // Devices chosen for the tray get their own icon: glyph on top, percentage below.
+        let mut list = Vec::new();
+        for c in self.cfg.devices.iter().filter(|c| c.tray) {
+            let Some(d) = snap.devices.iter().find(|d| d.key == c.key) else { continue };
+            let text = match (d.percent, &d.level_text) { (Some(p), _) => p.to_string(), (None, Some(t)) => t.chars().take(3).collect(), _ => "–".into() };
+            let low = d.percent.map(|p| c.threshold > 0 && p <= c.threshold).unwrap_or(false);
+            let color = if d.charging && !d.stale { gfx::MINT } else if low { gfx::ORANGE } else { 0 };
+            let tip = format!("{} {}{}", d.name, match d.percent { Some(p) => format!("{p}%"), None => text.clone() }, if d.charging && !d.stale { " (charging)" } else { "" });
+            list.push(crate::tray::TrayDevice { key: c.key.clone(), icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color, tip });
         }
+        self.tray.set_devices(&list);
+        let face = TrayFace::Logo;
         self.tray.set(&face, &tip);
     }
 
@@ -402,7 +400,7 @@ impl App {
                 Some(p) => {
                     let m2 = win::monitor_at(p.x + 20, p.y + 20);
                     let s2 = m2.dpi / 96.0;
-                    let (x, y) = win::clamp_to_work(p.x, p.y, (w_dip * s2) as i32, (h_dip * s2) as i32);
+                    let (x, y) = win::clamp_to_monitor(p.x, p.y, (w_dip * s2) as i32, (h_dip * s2) as i32);
                     (x, y, s2)
                 }
                 None => {
@@ -436,7 +434,7 @@ impl App {
         if let Some(b) = bar_rect {
             let r = win::window_rect(self.panel.hwnd);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let (x, y) = win::clamp_to_work(b.right - w, b.bottom - h, w, h);
+            let (x, y) = win::clamp_to_monitor(b.right - w, b.bottom - h, w, h);
             win::place(self.panel.hwnd, x, y, w, h, true, false);
         }
         unsafe {
@@ -488,7 +486,7 @@ impl App {
             }
         };
         let (w, h) = ((w_dip * s).round() as i32, (views::BAR_H * s).round() as i32);
-        let (x, y) = win::clamp_to_work(x, y, w, h);
+        let (x, y) = win::clamp_to_monitor(x, y, w, h);
         win::place(hwnd, x, y, w, h, true, false);
         self.bar.resize_canvas();
         self.bar.size = (w_dip, views::BAR_H);
@@ -508,44 +506,71 @@ impl App {
         self.update_demand();
     }
 
-    /// Snaps a dropped bar to a nearby work-area edge (taskbar side included).
-    fn snap_bar(&mut self) {
-        let r = win::window_rect(self.bar.hwnd);
+    /// Keeps a dropped window on screen (taskbar area allowed) and snaps it to a nearby edge:
+    /// screen edges, or the top edge of the taskbar.
+    fn drop_window(&mut self, hwnd: HWND) {
+        let r = win::window_rect(hwnd);
         let m = win::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         let s = m.dpi / 96.0;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let snap = (24.0 * s) as i32;
-        let gap = (6.0 * s) as i32;
+        let snap = (16.0 * s) as i32;
         let (mut x, mut y) = (r.left, r.top);
-        if (m.work.bottom - r.bottom).abs() < snap { y = m.work.bottom - h - gap; }
-        if (r.top - m.work.top).abs() < snap { y = m.work.top + gap; }
-        if (m.work.right - r.right).abs() < snap { x = m.work.right - w - gap; }
-        if (r.left - m.work.left).abs() < snap { x = m.work.left + gap; }
-        let (x, y) = win::clamp_to_work(x, y, w, h);
-        win::place(self.bar.hwnd, x, y, w, h, true, false);
-        self.cfg.bar_pos = Some(crate::config::SavedPos { x, y });
+        for edge in [m.rect.bottom, m.work.bottom] { if (edge - r.bottom).abs() < snap { y = edge - h; } }
+        for edge in [m.rect.top, m.work.top] { if (r.top - edge).abs() < snap { y = edge; } }
+        for edge in [m.rect.right, m.work.right] { if (edge - r.right).abs() < snap { x = edge - w; } }
+        for edge in [m.rect.left, m.work.left] { if (r.left - edge).abs() < snap { x = edge; } }
+        let (x, y) = win::clamp_to_monitor(x, y, w, h);
+        win::place(hwnd, x, y, w, h, true, false);
+        let pos = Some(crate::config::SavedPos { x, y });
+        if hwnd == self.bar.hwnd { self.cfg.bar_pos = pos; } else { self.cfg.panel_pos = pos; }
         self.cfg.save();
+        // Dropped on a monitor with another DPI: rebuild the canvas and size for it.
+        if let Some(surf) = self.surface(hwnd) {
+            if surf.canvas.as_ref().map(|c| (c.dpi - win::dpi_of(hwnd)).abs() > 0.5).unwrap_or(false) {
+                if hwnd == self.bar.hwnd { self.bar.canvas = None; self.layout_bar(); } else { self.panel.canvas = None; self.layout_panel(false); }
+                win::invalidate(hwnd);
+            }
+        }
+    }
+
+    /// The taskbar is topmost too and wins z-order when clicked: put our windows back on top.
+    fn keep_on_top(&self) {
+        for h in [self.bar.hwnd, self.panel.hwnd] {
+            if !win::is_visible(h) { continue; }
+            let r = win::window_rect(h);
+            let work = win::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2).work;
+            let over_taskbar = r.bottom > work.bottom || r.top < work.top || r.left < work.left || r.right > work.right;
+            if over_taskbar {
+                unsafe { let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            }
+        }
     }
 
     fn check_fullscreen(&mut self) {
-        if !self.cfg.hide_on_fullscreen || !self.cfg.bar_visible || self.capturing { return; }
+        if self.capturing { return; }
         let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
         let full = win::fullscreen_app_active(&ours);
         let bar_mon = win::monitor_of(self.bar.hwnd).handle;
-        let should_hide = full.map(|m| m == bar_mon).unwrap_or(false);
+        let should_hide = self.cfg.hide_on_fullscreen && self.cfg.bar_visible && full.map(|m| m == bar_mon).unwrap_or(false);
         if should_hide && !self.fullscreen_hidden {
             self.fullscreen_hidden = true;
             win::hide(self.bar.hwnd);
             self.update_demand();
         } else if !should_hide && self.fullscreen_hidden {
             self.fullscreen_hidden = false;
-            if !self.bar_swapped { unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); } }
+            if self.cfg.bar_visible && !self.bar_swapped { unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); } }
             self.update_demand();
         }
-        if full.is_none() && self.toast_data.is_none() && !self.pending_toasts.is_empty() {
-            let t = self.pending_toasts.remove(0);
-            self.show_toast(t);
-        }
+        if full.is_none() { self.next_toast(); }
+    }
+
+    /// Shows the next queued toast unless one is open or an app is full screen.
+    fn next_toast(&mut self) {
+        if self.toast_data.is_some() || self.pending_toasts.is_empty() { return; }
+        let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main];
+        if win::fullscreen_app_active(&ours).is_some() { return; }
+        let t = self.pending_toasts.remove(0);
+        self.show_toast(t);
     }
 
     // ------------------------------------------------------------ toast & tooltip
@@ -580,10 +605,7 @@ impl App {
         win::kill_timer(self.main, T_TOAST);
         win::hide(self.toast.hwnd);
         self.toast_data = None;
-        if !self.pending_toasts.is_empty() {
-            let t = self.pending_toasts.remove(0);
-            self.show_toast(t);
-        }
+        self.next_toast();
     }
 
     fn schedule_tip(&mut self, hwnd: HWND, id: Id, immediate: bool) {
@@ -799,7 +821,11 @@ impl App {
             let r = glance_update::download(&rel, &mut progress).and_then(|path| {
                 *st.lock().unwrap() = UpdateState::Installing;
                 post();
-                glance_update::launch_installer(&path)
+                if crate::elevate::is_elevated() {
+                    crate::elevate::run_detached(&path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK")
+                } else {
+                    glance_update::launch_installer(&path)
+                }
             });
             match r {
                 Ok(()) => { *st.lock().unwrap() = UpdateState::Installing; post(); }
@@ -929,7 +955,8 @@ impl App {
                     let id = s.id_at(x, y);
                     s.pressed = id;
                     s.moved = false;
-                    if id == Id::Drag || is_bar {
+                    // Bar: drag from anywhere. Panel: header, gaps and the value cells (buttons click).
+                    if is_bar || matches!(id, Id::Drag | Id::Metric(_) | Id::Device(_)) {
                         s.drag = Some((win::cursor(), (wr.left, wr.top)));
                         unsafe { SetCapture(hwnd); }
                     }
@@ -947,14 +974,7 @@ impl App {
                     if !dragged && id == s.pressed && id != Id::None && id != Id::Drag { clicked = Some(id); }
                     s.pressed = Id::None;
                 }
-                if dragged {
-                    if hwnd == self.bar.hwnd { self.snap_bar(); }
-                    if hwnd == self.panel.hwnd {
-                        let r = win::window_rect(hwnd);
-                        self.cfg.panel_pos = Some(crate::config::SavedPos { x: r.left, y: r.top });
-                        self.cfg.save();
-                    }
-                }
+                if dragged && (hwnd == self.bar.hwnd || hwnd == self.panel.hwnd) { self.drop_window(hwnd); }
                 if let Some(id) = clicked { self.click(hwnd, id); }
                 Some(LRESULT(0))
             }
@@ -981,6 +1001,11 @@ impl App {
                     let to_settings = self.settings.as_ref().map(|s| s.owns(next)).unwrap_or(false);
                     if !to_settings { self.hide_panel(); }
                 }
+                None
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                let moved = self.surface_mut(hwnd).map(|s| { let was = s.drag.take().is_some() && s.moved; s.pressed = Id::None; was }).unwrap_or(false);
+                if moved && (hwnd == self.bar.hwnd || hwnd == self.panel.hwnd) { self.drop_window(hwnd); }
                 None
             }
             WM_CLOSE => { if hwnd == self.panel.hwnd { self.hide_panel(); } Some(LRESULT(0)) }
@@ -1046,7 +1071,7 @@ impl App {
             }
             WM_TIMER => {
                 match wp.0 {
-                    T_FULLSCREEN => self.check_fullscreen(),
+                    T_FULLSCREEN => { self.check_fullscreen(); self.keep_on_top(); }
                     T_TIP => self.show_tip(),
                     T_TOAST => self.close_toast(),
                     T_FLASH => { win::kill_timer(self.main, T_FLASH); self.flash = None; self.refresh(false); }

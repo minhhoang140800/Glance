@@ -117,5 +117,5 @@ jobs:
           tag_name: ${{ steps.tag.outputs.name }}
           fail_on_unmatched_files: true
           files: |
-            dist/Glance-Setup-${{ steps.version.outputs.number }}.exe
-            dist/Glance-Setup-${{ steps.version.outputs.number }}.exe.sha256
+            dist/Glance-Setup.exe
+            dist/Glance-Setup.exe.sha256

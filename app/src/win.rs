@@ -115,14 +115,12 @@ pub fn is_visible(hwnd: HWND) -> bool { unsafe { IsWindowVisible(hwnd).as_bool()
 
 pub fn hide(hwnd: HWND) { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
 
-/// Clamps a window rect into the work area of the monitor it mostly sits on.
-pub fn clamp_to_work(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-    let m = monitor_at(x + w / 2, y + h / 2);
-    let wk = m.work;
-    let nx = x.max(wk.left).min(wk.right - w);
-    let ny = y.max(wk.top).min(wk.bottom - h);
-    (nx, ny)
+/// Clamps a window into the whole monitor it mostly sits on (the taskbar area is allowed).
+pub fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let m = monitor_at(x + w / 2, y + h / 2).rect;
+    (x.max(m.left).min(m.right - w), y.max(m.top).min(m.bottom - h))
 }
+
 
 /// A window covers its whole monitor and is in front (game, video, presentation).
 pub fn fullscreen_app_active(ours: &[HWND]) -> Option<HMONITOR> {

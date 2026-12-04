@@ -31,9 +31,9 @@ fn temp_value(v: Option<f32>, src: Option<TempSource>, what: &str) -> (String, S
         Some(t) => (format!("{:.0}°C", t), format!("{what}\n{:.0} °C", t), false),
         None => {
             let why = match src {
-                Some(TempSource::NeedsDriver) => "Sensor driver (PawnIO) is not installed",
-                Some(TempSource::NeedsAdmin) => "Glance needs to run as administrator",
-                Some(TempSource::Unsupported) => "Not reported by this hardware",
+                Some(TempSource::NeedsDriver) => "PawnIO driver missing",
+                Some(TempSource::NeedsAdmin) => "Needs administrator",
+                Some(TempSource::Unsupported) => "Not available",
                 _ => "Reading…",
             };
             ("—".into(), format!("{what}\n{why}"), true)
@@ -58,7 +58,7 @@ pub fn metric_item(kind: MetricKind, s: &Snapshot) -> MetricItem {
                 MetricItem {
                     icon: Icon::Ram,
                     value: format!("{used_s}/{t:.0} GB"),
-                    tip: format!("Memory\n{:.1} GB used of {:.1} GB usable ({t:.0} GB installed)", used, gb(m.total_bytes)),
+                    tip: format!("Memory\n{:.1} / {t:.0} GB", used),
                     muted: false,
                 }
             }
@@ -122,6 +122,11 @@ pub fn ordered_devices<'a>(cfg: &Config, snap: &'a Snapshot) -> Vec<(&'a DeviceV
     out
 }
 
+/// The icon shown for a device: the user's choice, else its kind.
+pub fn device_icon(cfg: &Config, key: &str, kind: &str) -> Icon {
+    Icon::for_kind(cfg.device(key).and_then(|c| c.icon.as_deref()).unwrap_or(kind))
+}
+
 // ---------------------------------------------------------------- panel
 
 pub const PANEL_W: f32 = 404.0;
@@ -153,7 +158,9 @@ fn focus_ring(c: &Canvas, r: R, radius: f32) { c.stroke(r.inset(-2.0), radius + 
 pub fn draw_panel(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id, focus: Id) {
     let (w, _) = panel_size(v);
     hits.clear();
-    hits.push(Hit { id: Id::Drag, r: R::new(0.0, 0.0, w, HEADER_H), tip: String::new(), focusable: false });
+    let (_, total_h) = panel_size(v);
+    // The whole panel background drags it; controls pushed later sit on top.
+    hits.push(Hit { id: Id::Drag, r: R::new(0.0, 0.0, w, total_h), tip: String::new(), focusable: false });
     // Header
     c.logo(PAD + 12.0, HEADER_H / 2.0 + 1.0, 22.0);
     c.text("Glance", R::new(PAD + 30.0, 0.0, 120.0, HEADER_H + 2.0), Font::Title, TEXT, Align::Left);
@@ -198,7 +205,7 @@ pub fn draw_panel(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id, focu
         let note = v.device_note.clone().unwrap_or_else(|| "No wireless devices found".into());
         c.icon(Icon::Battery, card.x + 26.0, card.cy(), 20.0, MUTED);
         c.text(&note, R::new(card.x + 46.0, card.y, card.w - 56.0, card.h), Font::Label, MUTED, Align::Left);
-        hits.push(Hit { id: Id::Device(255), r: card, tip: "Wireless devices\nSupported mice, keyboards, headsets and controllers appear here.".into(), focusable: false });
+        hits.push(Hit { id: Id::Device(255), r: card, tip: String::new(), focusable: false });
     } else {
         let n = v.devices.len().min(5);
         let cw = card.w / n as f32;

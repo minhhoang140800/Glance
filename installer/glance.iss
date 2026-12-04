@@ -30,7 +30,8 @@ SetupIconFile=..\assets\glance.ico
 UninstallDisplayIcon={app}\glance.exe
 UninstallDisplayName=Glance
 OutputDir=..\dist
-OutputBaseFilename=Glance-Setup-{#AppVersion}
+; One stable file name: the setup checks GitHub and installs the newest release when run.
+OutputBaseFilename=Glance-Setup
 WizardStyle=modern
 SolidCompression=yes
 Compression=lzma2/max
@@ -62,7 +63,8 @@ Source: "{#PawnDir}\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinsta
 #endif
 
 [Icons]
-Name: "{autoprograms}\Glance"; Filename: "{app}\glance.exe"; Comment: "Machine metrics, device batteries and region capture"
+Name: "{autoprograms}\Glance"; Filename: "{app}\glance.exe"
+Name: "{autodesktop}\Glance"; Filename: "{app}\glance.exe"
 
 [Registry]
 ; Print Screen opens Snipping Tool by default on Windows 11; give the key to Glance for this user.
@@ -78,9 +80,91 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN Glance"; Flags: runhidden 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM glance.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopGlance"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN Glance /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Glance Update"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceUpdate"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Glance Autostart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceAutostart"
 
 [Code]
+const
+  LatestApi = 'https://api.github.com/repos/minhhoang140800/Glance/releases/latest';
+  LatestSetup = 'https://github.com/minhhoang140800/Glance/releases/latest/download/Glance-Setup.exe';
+
+function HasParam(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then Result := True;
+end;
+
+{ 'v1.2.3' or '1.2.3' -> comparable number, 0 when unreadable. }
+function VersionNumber(V: String): Int64;
+var
+  Part: String;
+  I, P: Integer;
+begin
+  Result := 0;
+  if (Length(V) > 0) and (V[1] = 'v') then Delete(V, 1, 1);
+  for I := 1 to 3 do
+  begin
+    P := Pos('.', V);
+    if P = 0 then begin Part := V; V := ''; end else begin Part := Copy(V, 1, P - 1); Delete(V, 1, P); end;
+    Result := Result * 100000 + StrToInt64Def(Part, 0);
+  end;
+end;
+
+{ Tag of the newest GitHub release, '' when offline. }
+function LatestTag: String;
+var
+  Http: Variant;
+  Body: String;
+  P: Integer;
+begin
+  Result := '';
+  try
+    Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
+    Http.SetTimeouts(5000, 5000, 5000, 8000);
+    Http.Open('GET', LatestApi, False);
+    Http.SetRequestHeader('User-Agent', 'Glance-Setup');
+    Http.Send('');
+    if Http.Status <> 200 then Exit;
+    Body := Http.ResponseText;
+    P := Pos('"tag_name"', Body);
+    if P = 0 then Exit;
+    Delete(Body, 1, P + 9);
+    P := Pos('"', Body);
+    Delete(Body, 1, P);
+    P := Pos('"', Body);
+    Result := Copy(Body, 1, P - 1);
+  except
+    Result := '';
+  end;
+end;
+
+{ An older Glance-Setup.exe (kept in Downloads) fetches and runs the newest one instead. }
+function InitializeSetup: Boolean;
+var
+  Tag, Target, Params: String;
+  I, Code: Integer;
+begin
+  Result := True;
+  if HasParam('/NOCHECK') then Exit;
+  Tag := LatestTag;
+  if (Tag = '') or (VersionNumber(Tag) <= VersionNumber('{#AppVersion}')) then Exit;
+  try
+    DownloadTemporaryFile(LatestSetup, 'Glance-Setup-latest.exe', '', nil);
+    Target := ExpandConstant('{%TEMP}\Glance-Setup-latest.exe');
+    if not FileCopy(ExpandConstant('{tmp}\Glance-Setup-latest.exe'), Target, False) then Exit;
+    Params := '/NOCHECK';
+    for I := 1 to ParamCount do
+      Params := Params + ' "' + ParamStr(I) + '"';
+    if Exec(Target, Params, '', SW_SHOW, ewNoWait, Code) then
+      Result := False;
+  except
+    Result := True;
+  end;
+end;
+
 function PawnIOInstalled: Boolean;
 begin
   Result := RegKeyExists(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO');

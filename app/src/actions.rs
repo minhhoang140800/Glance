@@ -17,7 +17,7 @@ use crate::win::wide;
 /// Opens a file, app or folder as the normal (non-elevated) user, through the desktop shell.
 /// Falls back to a direct ShellExecute when the shell is not reachable.
 pub fn open(path: &str) -> Result<(), String> {
-    if path.trim().is_empty() { return Err("No path set. Choose one in Settings.".into()); }
+    if path.trim().is_empty() { return Err("No path set".into()); }
     if crate::elevate::is_elevated() {
         match open_via_shell(path) {
             Ok(()) => return Ok(()),
@@ -96,10 +96,11 @@ impl Clip {
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
             let p = GlobalLock(h) as *mut u8;
-            if p.is_null() { return Err("GlobalLock failed".into()); }
+            if p.is_null() { let _ = GlobalFree(Some(h)); return Err("GlobalLock failed".into()); }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             let _ = GlobalUnlock(h);
-            SetClipboardData(format, Some(HANDLE(h.0))).map_err(|e| e.to_string())?;
+            // On success the clipboard owns the block; on failure it is still ours to free.
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(h.0))) { let _ = GlobalFree(Some(h)); return Err(e.to_string()); }
             Ok(())
         }
     }

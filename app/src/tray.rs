@@ -1,4 +1,4 @@
-//! Notification-area icon: the Glance mark, or the chosen device's percentage drawn at the tray size.
+//! Notification-area icons: the Glance mark, plus one icon per chosen device (glyph over percentage).
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -8,24 +8,27 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const UID: u32 = 1;
-
-pub struct Tray { hwnd: HWND, icon: HICON, added: bool, last_key: String }
+/// Device icons use ids from here up (stable per device key while Glance runs).
+const DEVICE_UID: u32 = 100;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum TrayFace { Logo, Number { value: u8, color: u32 }, Text { text: String, color: u32 } }
 
-impl Tray {
-    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, icon: HICON::default(), added: false, last_key: String::new() } }
+/// One notification-area icon.
+struct Slot { uid: u32, icon: HICON, added: bool, last_key: String }
 
-    pub fn set(&mut self, face: &TrayFace, tip: &str) {
-        let key = format!("{face:?}|{tip}|{}", crate::win::light_taskbar());
+impl Slot {
+    fn new(uid: u32) -> Slot { Slot { uid, icon: HICON::default(), added: false, last_key: String::new() } }
+
+    /// Shows `make()` with `tip`; skipped when `key` did not change.
+    fn set(&mut self, hwnd: HWND, key: String, tip: &str, make: impl FnOnce() -> HICON) {
         if self.added && key == self.last_key { return; }
         self.last_key = key;
-        let new_icon = render(face);
+        let new_icon = make();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: UID,
+            hWnd: hwnd,
+            uID: self.uid,
             uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP,
             uCallbackMessage: WM_TRAY,
             hIcon: new_icon,
@@ -44,13 +47,62 @@ impl Tray {
         self.icon = new_icon;
     }
 
-    /// Explorer restarted (TaskbarCreated): add the icon again.
-    pub fn readd(&mut self) { self.added = false; self.last_key.clear(); }
+    fn remove(&mut self, hwnd: HWND) {
+        let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: self.uid, ..Default::default() };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !self.icon.is_invalid() { let _ = DestroyIcon(self.icon); }
+        }
+        self.icon = HICON::default();
+        self.added = false;
+    }
+}
+
+/// A device shown in the tray: glyph on top, percentage below.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TrayDevice { pub key: String, pub icon: crate::gfx::Icon, pub text: String, pub color: u32, pub tip: String }
+
+pub struct Tray { hwnd: HWND, main: Slot, devices: Vec<(String, Slot)>, next_uid: u32 }
+
+impl Tray {
+    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, main: Slot::new(UID), devices: Vec::new(), next_uid: DEVICE_UID } }
+
+    pub fn set(&mut self, face: &TrayFace, tip: &str) {
+        let key = format!("{face:?}|{tip}|{}", crate::win::light_taskbar());
+        self.main.set(self.hwnd, key, tip, || render(face));
+    }
+
+    /// Shows one icon per device in `list` (in order) and removes the others.
+    pub fn set_devices(&mut self, list: &[TrayDevice]) {
+        let hwnd = self.hwnd;
+        let light = crate::win::light_taskbar();
+        self.devices.retain_mut(|(k, slot)| {
+            let keep = list.iter().any(|d| &d.key == k);
+            if !keep { slot.remove(hwnd); }
+            keep
+        });
+        for d in list {
+            let pos = match self.devices.iter().position(|(k, _)| k == &d.key) {
+                Some(p) => p,
+                None => { self.devices.push((d.key.clone(), Slot::new(self.next_uid))); self.next_uid += 1; self.devices.len() - 1 }
+            };
+            let key = format!("{d:?}|{light}");
+            let dd = d.clone();
+            self.devices[pos].1.set(hwnd, key, &d.tip, move || render_device(&dd, light));
+        }
+    }
+
+    /// Explorer restarted (TaskbarCreated): add the icons again.
+    pub fn readd(&mut self) {
+        self.main.added = false;
+        self.main.last_key.clear();
+        for (_, s) in &mut self.devices { s.added = false; s.last_key.clear(); }
+    }
 
     pub fn remove(&mut self) {
-        let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: UID, ..Default::default() };
-        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
-        self.added = false;
+        let hwnd = self.hwnd;
+        self.main.remove(hwnd);
+        for (_, s) in &mut self.devices { s.remove(hwnd); }
     }
 
     /// Screen rect of the icon (to anchor the panel), if the shell reports it.
@@ -60,7 +112,65 @@ impl Tray {
     }
 }
 
-impl Drop for Tray { fn drop(&mut self) { self.remove(); unsafe { if !self.icon.is_invalid() { let _ = DestroyIcon(self.icon); } } } }
+impl Drop for Tray { fn drop(&mut self) { self.remove(); } }
+
+/// Device glyph in the top half, percentage in the bottom half, at the tray icon size.
+fn render_device(d: &TrayDevice, light: bool) -> HICON {
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi()) }.max(16);
+    match device_pixels(d, light, size) {
+        Some(argb) => make_icon(size, &argb),
+        None => render(&TrayFace::Text { text: d.text.clone(), color: d.color }),
+    }
+}
+
+/// Straight-alpha ARGB pixels (top-down) of a device tray icon of `size` px.
+fn device_pixels(d: &TrayDevice, light: bool, size: i32) -> Option<Vec<u32>> {
+    let fg = if light { 0x14171C } else { 0xFFFFFF };
+    let text_col = if d.color == 0 { fg } else { d.color };
+    let (c, bmp) = crate::gfx::Canvas::offscreen(size as u32)?;
+    let s = size as f32;
+    c.begin_transparent();
+    c.icon(d.icon, s / 2.0, s * 0.25, s * 0.58, fg);
+    let font = if d.text.len() >= 3 { s * 0.46 } else { s * 0.58 };
+    c.text_sized(&d.text, crate::gfx::R::new(-2.0, s * 0.42, s + 4.0, s * 0.62), font, text_col);
+    if !c.end() { return None; }
+    drop(c);
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    unsafe {
+        use windows::Win32::Graphics::Imaging::*;
+        let _ = bmp.CopyPixels(std::ptr::null::<WICRect>(), (size * 4) as u32, &mut px);
+    }
+    // Premultiplied BGRA -> straight ARGB for the icon.
+    let argb: Vec<u32> = px.chunks_exact(4).map(|p| {
+        let a = p[3] as u32;
+        if a == 0 { return 0; }
+        let un = |v: u8| ((v as u32 * 255 + a / 2) / a).min(255);
+        (a << 24) | (un(p[2]) << 16) | (un(p[1]) << 8) | un(p[0])
+    }).collect();
+    Some(argb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Renders sample icons, checks glyph on top and digits below, and writes them to
+    /// %TEMP%\glance-tray-<size>.argb for a visual check.
+    #[test]
+    fn device_icon_has_glyph_over_digits() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        for size in [16, 20, 24, 32] {
+            let d = TrayDevice { key: "k".into(), icon: crate::gfx::Icon::Gamepad, text: "95".into(), color: 0, tip: String::new() };
+            let px = device_pixels(&d, false, size).expect("render");
+            let s = size as usize;
+            let opaque = |rows: std::ops::Range<usize>| rows.flat_map(|y| (0..s).map(move |x| (x, y))).filter(|&(x, y)| px[y * s + x] >> 24 > 128).count();
+            assert!(opaque(0..s * 2 / 5) > 3, "glyph missing at {size}");
+            assert!(opaque(s / 2..s) > 3, "digits missing at {size}");
+            let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(std::env::temp_dir().join(format!("glance-tray-{size}.argb")), bytes);
+        }
+    }
+}
 
 fn tray_dpi() -> u32 {
     unsafe {

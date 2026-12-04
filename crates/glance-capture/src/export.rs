@@ -117,7 +117,7 @@ impl Exporter {
         // Overwrite the cropped pixels after all blending, including along the mask edges.
         for mark in marks {
             if let Shape::Redact(mask) = mark.shape {
-                image.redact(mask.offset(-selection.left, -selection.top));
+                image.redact(mask.offset(-selection.left, -selection.top), mark.color);
             }
         }
         Ok(image)
@@ -195,14 +195,16 @@ pub struct Image {
 }
 
 impl Image {
-    fn redact(&mut self, mask: Rect) {
+    /// Burns an opaque block of `color` (0xRRGGBB) into the BGRA pixels.
+    fn redact(&mut self, mask: Rect, color: u32) {
+        let bgra = [(color & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, ((color >> 16) & 0xFF) as u8, 255];
         let r = Rect::at(0, 0, self.width as i32, self.height as i32).intersection(mask);
         if !r.empty() {
             for y in r.top as usize..r.bottom as usize {
                 let start = (y * self.width as usize + r.left as usize) * 4;
                 let end = start + r.width() as usize * 4;
                 for pixel in self.pixels[start..end].chunks_exact_mut(4) {
-                    pixel.copy_from_slice(&[0, 0, 0, 255]);
+                    pixel.copy_from_slice(&bgra);
                 }
             }
         }
@@ -329,6 +331,16 @@ pub fn save(dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redact_uses_the_chosen_colour() {
+        let mut image = super::Image { width: 4, height: 2, pixels: vec![255; 4 * 2 * 4] };
+        image.redact(Rect::new(1, 0, 3, 1), 0xE5484D);
+        assert_eq!(&image.pixels[4..8], &[0x4D, 0x48, 0xE5, 255]);
+        assert_eq!(&image.pixels[8..12], &[0x4D, 0x48, 0xE5, 255]);
+        assert_eq!(&image.pixels[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&image.pixels[16..20], &[255, 255, 255, 255]);
+    }
+
     use super::*;
 
     #[test]
@@ -348,7 +360,7 @@ mod tests {
                 shape: Shape::Line(Point::new(26, 30), Point::new(34, 30)),
             },
             Mark {
-                color: 0xFFFFFF,
+                color: 0x000000,
                 shape: Shape::Redact(Rect::new(20, 20, 40, 40)),
             },
         ];

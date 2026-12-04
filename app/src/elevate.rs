@@ -54,3 +54,26 @@ pub fn autostart_enabled() -> Option<bool> {
     let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
     Some(!s.contains("disabled"))
 }
+
+/// Runs `exe args` elevated through a one-shot scheduled task, so it lives outside Glance's own task
+/// job (a child process would be killed when Glance exits) and needs no UAC prompt.
+pub fn run_detached(exe: &std::path::Path, args: &str) -> Result<(), String> {
+    const NAME: &str = "Glance Update";
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    // schtasks rejects an XML encoding declaration in a UTF-8 file, so none is written.
+    let xml = format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals><Principal id="U"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>
+  <Actions Context="U"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>
+</Task>"#,
+        esc(&exe.to_string_lossy()),
+        esc(args)
+    );
+    let file = std::env::temp_dir().join("glance-update-task.xml");
+    std::fs::write(&file, xml).map_err(|e| e.to_string())?;
+    let file_s = file.to_string_lossy().into_owned();
+    let ok = schtasks(&["/Create", "/TN", NAME, "/XML", &file_s, "/F"]) && schtasks(&["/Run", "/TN", NAME]);
+    let _ = std::fs::remove_file(&file);
+    if ok { Ok(()) } else { Err("Could not start the installer".into()) }
+}

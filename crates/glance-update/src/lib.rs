@@ -60,13 +60,15 @@ pub fn download(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let version = parse_version(&rel.version)?;
+    // Checksum lines name the asset as published (Glance-Setup.exe, or versioned on old releases).
+    let asset = rel.installer_url.rsplit('/').next().unwrap_or_default().to_owned();
     let name = installer_name(version);
     let expected = rel
         .sha256_url
         .as_deref()
         .map(|url| {
             let response = get_asset(url)?;
-            parse_checksum(&response.read_small("SHA-256 asset", 4096)?, &name)
+            parse_checksum(&response.read_small("SHA-256 asset", 4096)?, &asset)
         })
         .transpose()?;
     let mut response = get_asset(&rel.installer_url)?;
@@ -117,7 +119,7 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
             "/NORESTART",
             "/CLOSEAPPLICATIONS",
             // No /TASKS: with UsePreviousTasks=yes a silent upgrade keeps the user's earlier choices.
-            "/GLANCEUPDATE",
+            "/NOCHECK",
         ])
         .spawn()
         .map(|_| ())
@@ -150,6 +152,8 @@ fn parse_version(version: &str) -> Result<Version, String> {
     Ok(parsed)
 }
 
+pub const STABLE_INSTALLER: &str = "Glance-Setup.exe";
+
 fn installer_name([major, minor, patch]: Version) -> String {
     format!("Glance-Setup-{major}.{minor}.{patch}.exe")
 }
@@ -181,8 +185,6 @@ fn parse_latest(json: &[u8], current: Version) -> Result<Option<Release>, String
         return Ok(None);
     }
 
-    let name = installer_name(version);
-    let checksum_name = format!("{name}.sha256");
     let find_asset = |name: &str| {
         release
             .assets
@@ -190,9 +192,12 @@ fn parse_latest(json: &[u8], current: Version) -> Result<Option<Release>, String
             .find(|asset| asset.name == name)
             .map(|asset| asset.browser_download_url.clone())
     };
+    // Current releases ship one version-less "Glance-Setup.exe"; older ones were versioned.
+    let versioned = installer_name(version);
+    let name = if find_asset(STABLE_INSTALLER).is_some() { STABLE_INSTALLER.to_owned() } else { versioned };
     let installer_url = find_asset(&name)
         .ok_or_else(|| format!("GitHub release {} has no {name} asset", release.tag_name))?;
-    let sha256_url = find_asset(&checksum_name);
+    let sha256_url = find_asset(&format!("{name}.sha256"));
     asset_path(&installer_url)?;
     if let Some(url) = &sha256_url {
         asset_path(url)?;

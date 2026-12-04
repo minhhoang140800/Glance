@@ -346,7 +346,8 @@ impl<'a> Canvas<'a> {
         self.marks(view.marks, view.pending, Point::default(), view.typing);
         for mark in view.marks.iter().chain(view.pending) {
             if let Shape::Redact(mask) = mark.shape {
-                self.fill(mask, 0, 1.0);
+                // Solid block in the colour chosen in the palette (opaque, so it still hides content).
+                self.fill(mask, mark.color, 1.0);
             }
         }
         unsafe { self.target.PopAxisAlignedClip() };
@@ -407,7 +408,7 @@ impl<'a> Canvas<'a> {
         let p = center(r);
         let q = r.width().min(r.height()) as f32 / 32.0;
         let at = |x: f32, y: f32| (p.x as f32 + q * x, p.y as f32 + q * y);
-        let stroke = 1.6 * q;
+        let stroke = (1.6 * q).max(1.25);
         let line = |x, y, xx, yy| self.segment(at(x, y), at(xx, yy), stroke);
         let outline = |left, top, right, bottom| {
             let (left, top) = at(left, top);

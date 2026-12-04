@@ -728,7 +728,8 @@ impl Session<'_> {
                     DragKind::Draw {
                         origin: point,
                         mark: Mark {
-                            color: self.color,
+                            // Redact is always solid black; the palette colour is for drawing tools.
+                            color: if matches!(mark, Shape::Redact(_)) { 0x000000 } else { self.color },
                             shape: mark,
                         },
                     },

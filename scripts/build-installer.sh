@@ -47,7 +47,7 @@ mkdir -p dist
 MSYS2_ARG_CONV_EXCL=/D "$iscc" "/DAppVersion=$version" 'installer\glance.iss'
 (
     cd dist
-    name="Glance-Setup-$version.exe"
+    name="Glance-Setup.exe"
     digest=$(sha256sum "$name")
     printf '%s\n' "$digest" > "$name.sha256"
     printf '%s\n' "$digest"

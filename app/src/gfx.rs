@@ -74,7 +74,8 @@ pub fn factories() -> std::rc::Rc<Factories> {
 pub enum Font { Value, ValueSmall, Label, Small, Title, Tiny }
 
 pub struct Canvas {
-    pub rt: ID2D1HwndRenderTarget,
+    pub rt: ID2D1RenderTarget,
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
     brush: ID2D1SolidColorBrush,
     formats: Vec<(Font, IDWriteTextFormat)>,
     pub dpi: f32,
@@ -125,10 +126,48 @@ impl Canvas {
                 pixelSize: D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = f.d2d.CreateHwndRenderTarget(&props, &hprops).ok()?;
+            let hrt = f.d2d.CreateHwndRenderTarget(&props, &hprops).ok()?;
+            hrt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = hrt.CreateSolidColorBrush(&rgb(TEXT), None).ok()?;
+            let rt: ID2D1RenderTarget = hrt.clone().into();
+            Some(Canvas { rt, hwnd_rt: Some(hrt), brush, formats: Vec::new(), dpi, hwnd, f })
+        }
+    }
+
+    /// Off-screen canvas over a WIC bitmap (1 DIP = 1 px), e.g. for tray icons.
+    pub fn offscreen(size: u32) -> Option<(Canvas, IWICBitmap)> {
+        let f = factories();
+        unsafe {
+            let bmp = f.wic.CreateBitmap(size, size, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0, usage: D2D1_RENDER_TARGET_USAGE_NONE, minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = f.d2d.CreateWicBitmapRenderTarget(&bmp, &props).ok()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&rgb(TEXT), None).ok()?;
-            Some(Canvas { rt, brush, formats: Vec::new(), dpi, hwnd, f })
+            Some((Canvas { rt, hwnd_rt: None, brush, formats: Vec::new(), dpi: 96.0, hwnd: HWND::default(), f }, bmp))
+        }
+    }
+
+    /// Clears to transparent (off-screen use).
+    pub fn begin_transparent(&self) {
+        unsafe {
+            self.rt.BeginDraw();
+            self.rt.Clear(Some(&rgba(0, 0.0)));
+        }
+    }
+
+    /// Bold centred text with an explicit pixel size (tray digits).
+    pub fn text_sized(&self, s: &str, r: R, size: f32, c: u32) {
+        unsafe {
+            let Ok(tf) = self.f.dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")) else { return };
+            let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let w: Vec<u16> = s.encode_utf16().collect();
+            self.rt.DrawText(&w, &tf, &r.d2d(), self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_NATURAL);
         }
     }
 
@@ -140,7 +179,8 @@ impl Canvas {
             let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
             self.dpi = dpi;
             self.rt.SetDpi(dpi, dpi);
-            let _ = self.rt.Resize(&D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 });
+            let Some(hrt) = &self.hwnd_rt else { return };
+            let _ = hrt.Resize(&D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 });
         }
     }
 
@@ -301,6 +341,9 @@ pub enum Icon {
     Folder, Apps, Mute, Volume, PlayPause, Next, Capture, Text, Image, Pin, PinFilled, Collapse, Expand,
     Gear, Close, Plus, Up, Down, Trash, Check, Bolt, Battery, Update, Logo,
 }
+
+/// Device icons the user can pick from (kind names).
+pub const DEVICE_ICONS: [&str; 8] = ["mouse", "keyboard", "headset", "gamepad", "phone", "speaker", "microphone", "other"];
 
 impl Icon {
     pub fn for_kind(kind: &str) -> Icon {
