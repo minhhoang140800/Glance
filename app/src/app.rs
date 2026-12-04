@@ -826,9 +826,10 @@ impl App {
                     post();
                 }
             };
+            // Installing makes the UI thread quit, so it is set only once the installer is running on its
+            // own: setting it earlier ended the process while the installer task was still being created.
             let r = glance_update::download(&rel, &mut progress).and_then(|path| {
-                *st.lock().unwrap() = UpdateState::Installing;
-                post();
+                crate::log(&format!("update: downloaded {}, starting installer", path.display()));
                 if crate::elevate::is_elevated() {
                     crate::elevate::run_detached(&path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK")
                 } else {
@@ -836,8 +837,8 @@ impl App {
                 }
             });
             match r {
-                Ok(()) => { *st.lock().unwrap() = UpdateState::Installing; post(); }
-                Err(e) => { *st.lock().unwrap() = UpdateState::Error(e); post(); }
+                Ok(()) => { crate::log("update: installer started"); *st.lock().unwrap() = UpdateState::Installing; post(); }
+                Err(e) => { crate::log(&format!("update failed: {e}")); *st.lock().unwrap() = UpdateState::Error(e); post(); }
             }
         });
     }

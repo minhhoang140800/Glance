@@ -20,7 +20,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "glance"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "glance-battery",
  "glance-capture",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "glance-battery"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cc",
  "serde",
@@ -44,21 +44,21 @@ dependencies = [
 
 [[package]]
 name = "glance-capture"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "glance-sensors"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "glance-update"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
