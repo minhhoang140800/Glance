@@ -312,7 +312,8 @@ fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
         let old = SelectObject(dc, bmp.into());
         // Fit: the text fills the width; short text is capped by the height.
         let mut height = size + size / 8;
-        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+        // Semilight: at 16 px the regular face still reads as bold.
+        let face: Vec<u16> = "Segoe UI Semilight".encode_utf16().chain(std::iter::once(0)).collect();
         let w: Vec<u16> = text.encode_utf16().collect();
         // One character uses the size of two digits, so "5" is not taller than "90".
         let fit: Vec<u16> = if w.len() < 2 { "00".encode_utf16().collect() } else { w.clone() };
@@ -323,9 +324,15 @@ fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &fit, &mut sz);
             SelectObject(dc, prev);
-            if sz.cx <= size + 1 { break; }
+            if sz.cx <= size { break; }
             let _ = DeleteObject(font.into());
             height -= 1;
+        }
+        // One or two digits: one step smaller, so they sit closer to the size of "100".
+        if w.len() < 3 {
+            let _ = DeleteObject(font.into());
+            height -= 1;
+            font = CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
         }
         let prev_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);

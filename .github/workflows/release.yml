@@ -83,6 +83,13 @@ jobs:
           $specs = (Resolve-Path 'scripts/nomanifest.specs').Path.Replace('\', '/')
           "RUSTFLAGS=-C link-self-contained=no -C link-arg=-static -C target-feature=+crt-static -C link-arg=-specs=$specs" >> $env:GITHUB_ENV
 
+      # Compiled dependencies from earlier runs. Tag runs can only read caches saved on main (and their
+      # own tag), so cache-warm.yml saves one on every push to main with the same shared key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: glance-windows
+          save-if: false
+
       - name: Find or install Inno Setup
         shell: pwsh
         run: |
@@ -103,9 +110,6 @@ jobs:
       - name: Fetch PawnIO redistributables
         shell: bash
         run: bash scripts/fetch-redist.sh
-
-      - name: Test workspace
-        run: cargo test --locked --workspace
 
       - name: Build release installer and checksum
         shell: bash

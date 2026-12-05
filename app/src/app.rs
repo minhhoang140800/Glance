@@ -86,6 +86,9 @@ pub struct App {
     /// The release that ends a double click on the strip must not count as a new click.
     swallow_up: bool,
     last_dbl: Instant,
+    /// Single click on the bar (time, screen point, Settings page): the panel opens at once and a second
+    /// click on it at the same spot within the double-click time counts as a double click on the bar.
+    bar_click: Option<(Instant, (i32, i32), usize)>,
 }
 
 thread_local! {
@@ -162,6 +165,7 @@ pub fn run(shared: Arc<Shared>) {
         pending_show: false,
         swallow_up: false,
         last_dbl: Instant::now() - Duration::from_secs(5),
+        bar_click: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| a.start());
@@ -503,6 +507,17 @@ impl App {
         self.open_settings(Some(page));
     }
 
+    /// Second press of a double click that started on the bar (the panel has replaced the bar by now).
+    fn bar_double_click(&mut self) -> bool {
+        let Some((at, (bx, by), page)) = self.bar_click.take() else { return false };
+        let (cx, cy) = win::cursor();
+        let (dx, dy) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
+        if at.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64) || (cx - bx).abs() > dx || (cy - by).abs() > dy { return false; }
+        self.hide_panel();
+        self.double_click(page);
+        true
+    }
+
     pub fn toggle_panel(&mut self) {
         if win::is_visible(self.panel.hwnd) { self.hide_panel(); }
         // A click on the tray icon first deactivates (hides) the panel: do not reopen it at once.
@@ -811,7 +826,11 @@ impl App {
             }
         } else if hwnd == self.bar.hwnd {
             match id {
-                Id::Expand | Id::Metric(_) | Id::Device(_) => self.defer_show(),
+                Id::Expand | Id::Metric(_) | Id::Device(_) => {
+                    let page = match id { Id::Device(_) => crate::settings::PAGE_DEVICES, Id::Metric(_) => crate::settings::PAGE_PANEL, _ => crate::settings::PAGE_GENERAL };
+                    self.bar_click = Some((Instant::now(), win::cursor(), page));
+                    self.show_panel();
+                }
                 _ => {}
             }
         } else if hwnd == self.toast.hwnd {
@@ -1019,6 +1038,7 @@ impl App {
                 if self.tip_owner.0 == hwnd { self.hide_tip(); }
                 Some(LRESULT(0))
             }
+            WM_LBUTTONDOWN if hwnd == self.panel.hwnd && self.bar_double_click() => Some(LRESULT(0)),
             WM_LBUTTONDOWN => {
                 let (x, y) = win::lparam_xy(lp);
                 let wr = win::window_rect(hwnd);
