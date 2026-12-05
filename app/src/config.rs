@@ -147,6 +147,8 @@ pub struct Config {
     pub show_new_devices: bool,
     /// The first-run hint (tray icon may sit in the hidden-icons flyout) was shown.
     pub welcomed: bool,
+    /// Tray devices as a strip on the taskbar (glyph beside "93%") instead of two tray icons each.
+    pub tray_strip: bool,
 }
 
 impl Default for Config {
@@ -176,6 +178,7 @@ impl Default for Config {
             alerts_fired: Vec::new(),
             show_new_devices: true,
             welcomed: false,
+            tray_strip: false,
         }
     }
 }

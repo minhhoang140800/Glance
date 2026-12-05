@@ -371,8 +371,16 @@ impl App {
             let tip = format!("{} {}{}", d.name, match d.percent { Some(p) => format!("{p}%"), None => d.level_text.clone().unwrap_or_default() }, if d.charging && !d.stale { " (charging)" } else { "" });
             list.push(crate::tray::TrayDevice { key: c.key.clone(), icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color, tip });
         }
-        // Real tray icons: the taskbar keeps room for them and hides them under full-screen apps.
-        self.tray.set_devices(&list);
+        if self.cfg.tray_strip {
+            // Battery Monitor style: glyph and "93%" side by side in a strip on the taskbar.
+            let items = list.iter().map(|d| crate::taskstrip::StripItem { icon: d.icon, text: if d.text.chars().all(|c| c.is_ascii_digit()) { format!("{}%", d.text) } else { d.text.clone() }, color: d.color }).collect();
+            self.tray.set_devices(&[]);
+            self.strip.set(items);
+        } else {
+            // Real tray icons: the taskbar keeps room for them and hides them under full-screen apps.
+            self.strip.set(Vec::new());
+            self.tray.set_devices(&list);
+        }
         let face = TrayFace::Logo;
         self.tray.set(&face, &tip);
     }
@@ -605,9 +613,7 @@ impl App {
             if self.cfg.bar_visible && !self.bar_swapped { unsafe { let _ = ShowWindow(self.bar.hwnd, SW_SHOWNOACTIVATE); } }
             self.update_demand();
         }
-        // The strip sits on the primary taskbar: hide it while a full-screen app covers that monitor.
-        let primary = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
-        self.strip.set_fullscreen(full.contains(&primary));
+        // The strip is a child of the taskbar (hidden with it under full-screen apps); follow the tray's edge.
         self.strip.update();
         if full.is_empty() { self.next_toast(); }
     }
@@ -1186,7 +1192,7 @@ impl App {
                 None
             }
             WM_ENDSESSION => { self.cfg.save(); None }
-            m if m == self.wm_taskbar_created => { self.tray.readd(); self.refresh(false); Some(LRESULT(0)) }
+            m if m == self.wm_taskbar_created => { self.tray.readd(); self.strip.update(); self.refresh(false); Some(LRESULT(0)) }
             _ => None,
         }
     }

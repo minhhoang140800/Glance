@@ -1,6 +1,8 @@
 //! Battery strip on the taskbar, just left of the notification area: device glyph and percentage side
-//! by side for every device marked "Tray". A per-pixel-alpha layered window, so only the glyphs and
-//! digits show over the taskbar.
+//! by side for every device marked "Tray" (Settings › Devices › Tray style › Taskbar strip).
+//! Like BatteryHub's widget it is a per-pixel-alpha layered CHILD window of the taskbar (Shell_TrayWnd):
+//! it is part of the taskbar, so it never fights the taskbar or a game for the top of the z-order and
+//! goes away with the taskbar under full-screen apps.
 use crate::gfx::{self, Icon, R};
 use crate::win;
 use windows::core::PCWSTR;
@@ -12,11 +14,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub struct StripItem { pub icon: Icon, pub text: String, pub color: u32 }
 
 pub struct Strip {
+    /// The child window (invalid until there is something to show; Explorer restarts destroy it).
     pub hwnd: HWND,
+    parent: HWND,
     items: Vec<StripItem>,
-    /// What is on screen now (items, rect, light taskbar): skip redraws when nothing changed.
+    /// What is on screen now (items, rect in taskbar client coords, light taskbar).
     shown: Option<(Vec<StripItem>, RECT, bool)>,
-    hidden_fullscreen: bool,
 }
 
 /// Sizes in px at 96 DPI.
@@ -27,56 +30,64 @@ const ITEM_GAP: f32 = 14.0;
 const EDGE: f32 = 6.0;
 
 impl Strip {
-    pub fn new() -> Strip {
-        let hwnd = win::popup("Glance taskbar", WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, None);
-        Strip { hwnd, items: Vec::new(), shown: None, hidden_fullscreen: false }
-    }
+    pub fn new() -> Strip { Strip { hwnd: HWND::default(), parent: HWND::default(), items: Vec::new(), shown: None } }
 
     pub fn set(&mut self, items: Vec<StripItem>) {
         if items != self.items { self.items = items; self.update(); }
     }
 
-    pub fn set_fullscreen(&mut self, on: bool) {
-        if on != self.hidden_fullscreen { self.hidden_fullscreen = on; self.shown = None; self.update(); }
+    fn destroy(&mut self) {
+        if !self.hwnd.is_invalid() { unsafe { let _ = DestroyWindow(self.hwnd); } }
+        self.hwnd = HWND::default();
+        self.parent = HWND::default();
+        self.shown = None;
     }
 
-    /// Re-places and redraws when the taskbar, its tray or the items changed; keeps it above the taskbar.
+    /// Re-places and redraws when the taskbar, its tray or the items changed.
     pub fn update(&mut self) {
-        let Some((tb, right, dpi)) = (if self.items.is_empty() || self.hidden_fullscreen { None } else { anchor() }) else {
-            if win::is_visible(self.hwnd) { win::hide(self.hwnd); }
-            self.shown = None;
-            return;
-        };
+        let anchor = if self.items.is_empty() { None } else { anchor() };
+        let Some((tb, right, dpi)) = anchor else { self.destroy(); return };
+        unsafe {
+            // Explorer restarted (the old taskbar and our child are gone) or first use: create the child.
+            if self.hwnd.is_invalid() || !IsWindow(Some(self.hwnd)).as_bool() || self.parent != tb {
+                self.destroy();
+                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, win::CLASS, windows::core::w!("Glance taskbar"),
+                    WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, Some(tb), None, Some(win::hinstance()), None) else { return };
+                self.hwnd = h;
+                self.parent = tb;
+            }
+        }
         let s = dpi / 96.0;
         let light = win::light_taskbar();
         let widths: Vec<f32> = self.items.iter().map(|i| (GLYPH + GAP) * s + gfx::measure_taskbar(&i.text, FONT * s)).collect();
         let w = (widths.iter().sum::<f32>() + ITEM_GAP * s * (widths.len() as f32 - 1.0) + 2.0 * EDGE * s).ceil() as i32;
-        let h = tb.bottom - tb.top;
-        let rect = RECT { left: right - w, top: tb.top, right, bottom: tb.bottom };
+        let mut client = RECT::default();
+        unsafe { let _ = GetClientRect(tb, &mut client); }
+        let h = client.bottom - client.top;
+        if h < 16 { return; }
+        let mut p = POINT { x: right, y: 0 };
+        unsafe { let _ = windows::Win32::Graphics::Gdi::ScreenToClient(tb, &mut p); }
+        let rect = RECT { left: (p.x - w).max(0), top: 0, right: p.x.max(w), bottom: h };
         let key = (self.items.clone(), rect, light);
-        if self.shown.as_ref() == Some(&key) {
-            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
-            return;
-        }
+        if self.shown.as_ref() == Some(&key) { return; }
         let Some(px) = render(&self.items, &widths, w, h, s, light) else { return };
-        if push(self.hwnd, &px, rect) {
-            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        if push(self.hwnd, &px, w, h) {
+            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), rect.left, rect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
             self.shown = Some(key);
         }
     }
 }
 
-/// Primary taskbar rect, the x where the strip ends (left edge of the notification area) and the
-/// taskbar DPI. None when the taskbar is vertical or auto-hidden.
-fn anchor() -> Option<(RECT, i32, f32)> {
+impl Drop for Strip { fn drop(&mut self) { self.destroy(); } }
+
+/// Primary taskbar, the screen x where the strip ends (left edge of the notification area) and the
+/// taskbar DPI. None when the taskbar is vertical.
+fn anchor() -> Option<(HWND, i32, f32)> {
     unsafe {
         let tb = FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
-        if !IsWindowVisible(tb).as_bool() { return None; }
         let mut r = RECT::default();
         GetWindowRect(tb, &mut r).ok()?;
-        let mon = win::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2).rect;
-        // Horizontal and fully on screen (an auto-hidden taskbar sits mostly off screen).
-        if r.right - r.left < r.bottom - r.top || r.top < mon.top || r.bottom > mon.bottom || r.bottom - r.top < 16 { return None; }
+        if r.right - r.left < r.bottom - r.top || r.bottom - r.top < 16 { return None; }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(tb).max(96) as f32;
         let notify = FindWindowExW(Some(tb), None, windows::core::w!("TrayNotifyWnd"), PCWSTR::null()).unwrap_or_default();
         let mut nr = RECT::default();
@@ -86,7 +97,7 @@ fn anchor() -> Option<(RECT, i32, f32)> {
         if let Some(w) = widgets_button(tb, right) {
             if w.right <= right + 4 && w.right >= right - (300.0 * dpi / 96.0) as i32 && w.left > (r.left + r.right) / 2 { right = right.min(w.left); }
         }
-        Some((r, right - (4.0 * dpi / 96.0) as i32, dpi))
+        Some((tb, right - (4.0 * dpi / 96.0) as i32, dpi))
     }
 }
 
@@ -155,9 +166,8 @@ fn render(items: &[StripItem], widths: &[f32], w: i32, h: i32, s: f32, light: bo
     Some(px)
 }
 
-/// Shows premultiplied BGRA `px` at `rect` with per-pixel alpha.
-fn push(hwnd: HWND, px: &[u8], rect: RECT) -> bool {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+/// Puts premultiplied BGRA `px` (w x h) into the layered child with per-pixel alpha (placed by SetWindowPos).
+fn push(hwnd: HWND, px: &[u8], w: i32, h: i32) -> bool {
     unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
@@ -168,13 +178,13 @@ fn push(hwnd: HWND, px: &[u8], rect: RECT) -> bool {
                 std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
                 let old = SelectObject(mem, dib.into());
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let pos = POINT { x: rect.left, y: rect.top };
                 let size = SIZE { cx: w, cy: h };
                 let src = POINT::default();
-                let r = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
+                let r = UpdateLayeredWindow(hwnd, Some(screen), None, Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+                if let Err(e) = &r { crate::log(&format!("strip: UpdateLayeredWindow failed: {e}")); }
                 SelectObject(mem, old);
                 let _ = DeleteObject(dib.into());
-                r
+                r.is_ok()
             }
             _ => false,
         };

@@ -52,6 +52,7 @@ enum Cmd {
     DevBar(usize),
     DevThreshold(usize, i32),
     DevTray(usize),
+    TrayStyle(bool),
     DevIcon(usize),
     DevMove(usize, bool),
     DevForget(usize),
@@ -381,6 +382,11 @@ fn paint(app: &mut App) {
                 y += ROW;
                 x.label(cx, y, cw - 60.0, "Show new devices automatically", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.show_new_devices, Cmd::NewDevices, "");
+                y += ROW;
+                // How devices ticked "Tray" show: two tray icons each, or one strip on the taskbar.
+                x.label(cx, y, cw - 250.0, "Tray style", "");
+                x.button(R::new(cx + cw - 236.0, y + 9.0, 96.0, 30.0), "Icons", Cmd::TrayStyle(false), !cfg.tray_strip, "Device icon and number as tray icons");
+                x.button(R::new(cx + cw - 132.0, y + 9.0, 132.0, 30.0), "Taskbar strip", Cmd::TrayStyle(true), cfg.tray_strip, "Icon and percentage side by side on the taskbar");
                 y += ROW + 8.0;
                 if cfg.devices.is_empty() {
                     let t = if snap.battery_ready { "No devices found" } else { "Scanning…" };
@@ -773,6 +779,7 @@ fn run(app: &mut App, cmd: Cmd) {
             }
         }
         Cmd::DevTray(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.tray = !d.tray; } }
+        Cmd::TrayStyle(on) => app.cfg.tray_strip = on,
         Cmd::DevIcon(i) => {
             if let Some(d) = app.cfg.devices.get_mut(i) {
                 let cur = d.icon.clone().unwrap_or_else(|| d.kind.clone());
