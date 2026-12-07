@@ -69,7 +69,7 @@ fn render(path: &std::path::Path, w: f32, h: f32, draw: impl FnOnce(&mut Canvas)
     c.dpi = 96.0 * K;
     c.begin(BG);
     draw(&mut c);
-    c.end();
+    if !c.end() { return Err(format!("drawing {} failed", path.display())); }
     save_png(&bmp, path)
 }
 
