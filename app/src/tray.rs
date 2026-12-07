@@ -141,7 +141,8 @@ fn glyph_icon(icon: crate::gfx::Icon, fg: u32) -> HICON {
 fn glyph_pixels(icon: crate::gfx::Icon, fg: u32, size: i32) -> Option<Vec<u32>> {
     let s = size as f32;
     // First pass at a safe scale to measure the drawn shape, then draw again so the shape itself
-    // (not its 24-unit design box) fills the icon: up to the full width and ~80% of the height.
+    // (not its 24-unit design box) is as large as the Windows tray glyphs (Wi-Fi, volume): up to the
+    // full width and 4/5 of the height (about 16 x 12 px of solid ink at 100%).
     let probe = glyph_render(icon, fg, size, s / 2.0, s / 2.0, s * 0.6)?;
     let (mut x0, mut y0, mut x1, mut y1) = (size, size, -1, -1);
     for (i, p) in probe.iter().enumerate() {
@@ -152,7 +153,7 @@ fn glyph_pixels(icon: crate::gfx::Icon, fg: u32, size: i32) -> Option<Vec<u32>> 
     }
     if x1 < x0 { return Some(probe); }
     let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
-    let f = ((s - 1.0) / bw).min((s * 0.8).round() / bh);
+    let f = (s / bw).min((s * 0.8).round() / bh);
     let (bcx, bcy) = ((x0 + x1 + 1) as f32 / 2.0, (y0 + y1 + 1) as f32 / 2.0);
     let (cx, cy) = (s / 2.0 - (bcx - s / 2.0) * f, s / 2.0 - (bcy - s / 2.0) * f);
     glyph_render(icon, fg, size, cx, cy, s * 0.6 * f)
@@ -313,13 +314,13 @@ fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return None };
         let old = SelectObject(dc, bmp.into());
-        // Fit: the text fills the width; short text is capped by the height.
-        let mut height = size + size / 8;
-        // Semilight: at 16 px the regular face still reads as bold.
+        // Digits 5/8 of the icon tall (10 px at 100%): between the clock's digits and the tray glyphs,
+        // the same for one or two digits; only longer text ("100") gets smaller to fit the width.
+        // Segoe UI digits are about 0.7 em tall.
+        let mut height = ((size as f32 * 0.625) / 0.7).round() as i32;
         let face: Vec<u16> = "Segoe UI Semilight".encode_utf16().chain(std::iter::once(0)).collect();
         let w: Vec<u16> = text.encode_utf16().collect();
-        // One character uses the size of two digits, so "5" is not taller than "90".
-        let fit: Vec<u16> = if w.len() < 2 { "00".encode_utf16().collect() } else { w.clone() };
+        let fit = w.clone();
         let mut font = HFONT::default();
         for _ in 0..16 {
             font = CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
@@ -330,12 +331,6 @@ fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
             if sz.cx <= size { break; }
             let _ = DeleteObject(font.into());
             height -= 1;
-        }
-        // One or two digits: one step smaller, so they sit closer to the size of "100".
-        if w.len() < 3 {
-            let _ = DeleteObject(font.into());
-            height -= 1;
-            font = CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr()));
         }
         let prev_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);

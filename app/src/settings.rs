@@ -14,7 +14,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Controls::{SetWindowTheme, EM_LIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const PAGE_GENERAL: usize = 0;
@@ -79,7 +79,7 @@ enum Cmd {
 struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
 
 /// One-line field over a device name in Settings › Devices.
-struct Rename { index: usize, edit: HWND, font: HFONT }
+struct Rename { index: usize, edit: HWND, font: HFONT, placed: bool }
 
 pub struct Settings {
     pub surface: Surface,
@@ -199,18 +199,42 @@ impl Settings {
             SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(60)), None);
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             let _ = SetWindowTheme(edit, w!("DarkMode_CFD"), PCWSTR::null());
-            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             let _ = SetFocus(Some(edit));
         }
         RENAME_HWND.with(|c| c.set(edit.0 as isize));
-        self.rename = Some(Rename { index, edit, font });
+        self.rename = Some(Rename { index, edit, font, placed: false });
         win::invalidate(hwnd);
     }
 
-    fn place_rename(&self, r: R) {
-        let Some(e) = &self.rename else { return };
+    fn place_rename(&mut self, r: R) {
         let s = win::dpi_of(self.surface.hwnd) / 96.0;
-        unsafe { let _ = SetWindowPos(e.edit, None, (r.x * s) as i32, (r.y * s) as i32, (r.w * s) as i32, (r.h * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE); }
+        let Some(e) = self.rename.as_mut() else { return };
+        // Centre the text line in the box: an EDIT draws its line at the top.
+        let line = unsafe {
+            let dc = GetDC(Some(e.edit));
+            let old = SelectObject(dc, e.font.into());
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            ReleaseDC(Some(e.edit), dc);
+            tm.tmHeight
+        };
+        let (x, w) = ((r.x * s) as i32, (r.w * s) as i32);
+        let (top, bottom) = ((r.y * s) as i32, ((r.y + r.h) * s) as i32);
+        let h = line.min(bottom - top).max(1);
+        let y = top + (bottom - top - h) / 2;
+        if !e.placed {
+            // Created 10 px wide, the field had scrolled to the end of the name. Select the whole name while
+            // the field is wide enough to show all of it, then give it its size: it keeps showing the start.
+            e.placed = true;
+            unsafe {
+                let _ = SetWindowPos(e.edit, None, x, y, 4000, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(e.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(0)));
+                SendMessageW(e.edit, EM_SCROLLCARET, None, None);
+                SendMessageW(e.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        }
+        unsafe { let _ = SetWindowPos(e.edit, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE); }
     }
 
     fn place_editor(&self, label_r: R, text_r: R) {
@@ -479,7 +503,7 @@ fn paint(app: &mut App) {
                         if renaming == Some(i) {
                             x.c.fill(nr, 6.0, 0x0E0F14);
                             x.c.stroke(nr, 6.0, MINT, 1.0);
-                            rename_rect = Some(R::new(nr.x + 6.0, nr.y + 4.0, nr.w - 12.0, nr.h - 7.0));
+                            rename_rect = Some(R::new(nr.x + 6.0, nr.y + 2.0, nr.w - 12.0, nr.h - 4.0));
                         } else {
                             let name_id = x.id(Cmd::DevRename(i));
                             if x.hot(name_id) { x.c.fill(nr, 6.0, CARD_HOVER); }

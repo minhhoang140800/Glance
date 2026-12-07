@@ -57,6 +57,10 @@ Name: "printscreen"; Description: "Use the Print Screen key for Glance capture"
 Name: "sensordriver"; Description: "Install the PawnIO sensor driver (CPU temperature)"
 #endif
 
+[InstallDelete]
+; OCR files of the previous version (DLL names change between Tesseract builds).
+Type: filesandordirs; Name: "{app}\ocr"
+
 [Files]
 Source: "..\target\release\glance.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: RegisterTasks
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"

@@ -49,6 +49,24 @@ pub fn private_mb() -> f64 {
     c.PrivateUsage as f64 / 1048576.0
 }
 
+/// Update now downloads the setup into %TEMP% and Glance quits while it runs: remove setups (and
+/// unfinished downloads) left there, a minute after start so a setup that is still closing is free.
+fn remove_old_installers() {
+    let _ = std::thread::Builder::new().name("cleanup".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("glance-setup") && (name.ends_with(".exe") || name.ends_with(".part")) && e.path().is_file() {
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => log(&format!("cleanup: removed {name}")),
+                    Err(err) => log(&format!("cleanup: {name} kept ({err})")),
+                }
+            }
+        }
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
@@ -90,6 +108,7 @@ fn main() {
         return;
     }
     log(&format!("start {} elevated={} mem={:.1}MB", env!("CARGO_PKG_VERSION"), elevate::is_elevated(), private_mb()));
+    remove_old_installers();
     let shared = state::Shared::new();
     app::run(shared);
     log("exit");
