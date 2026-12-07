@@ -134,7 +134,6 @@ pub fn handles(r: Rect, size: i32, screen: Rect) -> impl Iterator<Item = (Handle
 }
 
 pub const TOOL_COUNT: i32 = 8;
-pub const ACTION_COUNT: i32 = 3;
 pub const COLORS: [u32; 7] = [
     0xE5484D, 0xF5A524, 0xF7D154, 0x46A758, 0x3E8EED, 0xFFFFFF, 0x111111,
 ];
@@ -149,7 +148,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(r: Rect, screen: Rect, dpi: f32) -> Self {
+    pub fn new(r: Rect, screen: Rect, dpi: f32, action_count: i32) -> Self {
         let px = |n: f32| (n * dpi).round().max(1.0) as i32;
         let padding = px(3.0).min(screen.height() / 32).min(screen.width() / 16);
         let gap = px(10.0);
@@ -167,7 +166,7 @@ impl Layout {
             (r.right - width - gap, r.top + gap)
         };
         let mut tools = Rect::at(tool_x, tool_y, width, height).fit(screen);
-        let action_width = button * ACTION_COUNT + 2 * padding;
+        let action_width = button * action_count + 2 * padding;
         let action_y = if r.bottom + gap + width <= screen.bottom {
             r.bottom + gap
         } else if r.top - gap - width >= screen.top {
@@ -282,17 +281,17 @@ mod tests {
     fn toolbar_follows_right_left_inside_priority() {
         let screen = Rect::at(0, 0, 900, 600);
         let region = Rect::new(110, 100, 500, 400);
-        let layout = Layout::new(region, screen, 1.0);
+        let layout = Layout::new(region, screen, 1.0, 3);
         assert!(layout.tools.left > region.right);
         assert!(layout.actions.top > region.bottom);
         assert_eq!(layout.actions.right, region.right);
 
         let region = Rect::new(110, 320, 895, 596);
-        let layout = Layout::new(region, screen, 1.0);
+        let layout = Layout::new(region, screen, 1.0, 3);
         assert!(layout.tools.right < region.left);
         assert!(layout.actions.bottom < region.top);
 
-        let layout = Layout::new(screen, screen, 1.5);
+        let layout = Layout::new(screen, screen, 1.5, 3);
         assert_eq!(layout.actions.right, screen.right);
         assert!(layout.tools.left > screen.left + screen.width() / 2);
         assert!(layout.actions.top > screen.top + screen.height() / 2);
@@ -302,7 +301,7 @@ mod tests {
         }
 
         let compact = Rect::at(0, 0, 180, 300);
-        let layout = Layout::new(compact, compact, 2.0);
+        let layout = Layout::new(compact, compact, 2.0, 3);
         assert_eq!(layout.actions.right, compact.right);
         assert!(layout.actions.intersection(layout.tools).empty());
         assert_eq!(layout.swatch(6).width(), layout.button);

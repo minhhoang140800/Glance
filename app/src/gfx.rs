@@ -367,7 +367,7 @@ pub fn measure(s: &str, font: Font) -> f32 {
 pub enum Icon {
     Cpu, Ram, Gpu, Thermo, Mouse, Keyboard, Headset, Gamepad, Phone, Speaker, Mic, Device,
     Folder, Apps, Mute, Volume, PlayPause, Next, Capture, Text, Image, Pin, PinFilled, Collapse, Expand,
-    Gear, Close, Plus, Up, Down, Trash, Check, Bolt, Battery, Update, Logo,
+    Gear, Close, Plus, Up, Down, Trash, Check, Bolt, Battery, Update, Logo, Qr,
 }
 
 /// Device icons the user can pick from (kind names).
@@ -528,6 +528,14 @@ impl Canvas {
                 pl(&[(4.5, 5.0), (4.5, 9.5), (9.0, 9.5)], false, false);
             }
             Icon::Logo => self.logo(cx, cy, s),
+            Icon::Qr => {
+                st(rr(4.0, 4.0, 10.5, 10.5, 1.5));
+                st(rr(13.5, 4.0, 20.0, 10.5, 1.5));
+                st(rr(4.0, 13.5, 10.5, 20.0, 1.5));
+                for (bx, by) in [(6.25, 6.25), (15.75, 6.25), (6.25, 15.75), (13.5, 13.5), (17.5, 13.5), (13.5, 17.5), (17.5, 17.5), (15.5, 15.5)] {
+                    self.fill(R::new(x(bx), y(by), 2.5 * k, 2.5 * k), 0.0, c);
+                }
+            }
         }
     }
 

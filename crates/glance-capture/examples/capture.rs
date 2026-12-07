@@ -15,6 +15,7 @@ fn main() -> Result<(), String> {
         default_color: 0xE5484D,
         accent: 0x72DDB5,
         save_dir: PathBuf::from(profile).join("Pictures").join("Glance"),
+        qr_only: std::env::args().any(|a| a == "--qr"),
     };
     println!("{:?}", run(&options)?);
     Ok(())

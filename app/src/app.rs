@@ -337,6 +337,7 @@ impl App {
                 Action::PlayPause => { item.icon = Icon::PlayPause; item.tip = "Play / pause".into(); }
                 Action::NextTrack => { item.icon = Icon::Next; item.tip = "Next track".into(); }
                 Action::Capture => { item.icon = Icon::Capture; item.tip = format!("Capture region\n{}", self.cfg.capture_hotkey.text()); }
+                Action::QrScan => { item.icon = Icon::Qr; item.tip = "Scan QR\nCopies the content of a QR code".into(); }
                 Action::Text { text, .. } => { item.icon = Icon::Text; item.tip = format!("Copy text\n{}", crate::config::short(text, 60)); }
                 Action::Image { path, .. } => { item.icon = Icon::Image; item.image = Some(path.clone()); item.tip = format!("Copy image\n{}", a.title()); }
             }
@@ -740,14 +741,17 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
-    pub fn start_capture(&mut self, from_panel: bool) {
+    pub fn start_capture(&mut self, from_panel: bool) { self.start_capture_mode(from_panel, false) }
+
+    /// `qr_only`: scan mode, the content of the QR code the user drags over is copied.
+    pub fn start_capture_mode(&mut self, from_panel: bool, qr_only: bool) {
         if self.capturing { return; }
         self.capturing = true;
         self.panel_before_capture = from_panel && self.cfg.pinned && win::is_visible(self.panel.hwnd);
         self.hide_panel();
         self.hide_tip();
         if self.toast_data.is_some() { win::hide(self.toast.hwnd); }
-        let opts = glance_capture::CaptureOptions { default_color: self.cfg.pen_color, accent: gfx::MINT, save_dir: self.cfg.save_dir() };
+        let opts = glance_capture::CaptureOptions { default_color: self.cfg.pen_color, accent: gfx::MINT, save_dir: self.cfg.save_dir(), qr_only };
         let result = self.capture_result.clone();
         let main = self.main.0 as isize;
         let delay = if from_panel { 180 } else { 30 };
@@ -771,6 +775,10 @@ impl App {
             Some(Ok(glance_capture::CaptureOutcome::Saved(p))) => {
                 let shown = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 self.push_toast(Toast { kind: ToastKind::Info, title: "Saved".into(), line: crate::config::short(&shown, 40) });
+            }
+            Some(Ok(glance_capture::CaptureOutcome::QrCopied(text))) => {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.push_toast(Toast { kind: ToastKind::Info, title: "QR copied".into(), line: crate::config::short(&line, 40) });
             }
             Some(Ok(glance_capture::CaptureOutcome::Copied)) => {
                 self.push_toast(Toast { kind: ToastKind::Info, title: "Copied".into(), line: "Image is on the clipboard".into() });
@@ -801,6 +809,7 @@ impl App {
             Action::PlayPause => { actions::play_pause(); Ok(false) }
             Action::NextTrack => { actions::next_track(); Ok(false) }
             Action::Capture => { self.start_capture(true); Ok(false) }
+            Action::QrScan => { self.start_capture_mode(true, true); Ok(false) }
             Action::Text { text, .. } => actions::copy_text(self.main, text).map(|_| true),
             Action::Image { path, .. } => actions::copy_image(self.main, path).map(|_| true),
         };

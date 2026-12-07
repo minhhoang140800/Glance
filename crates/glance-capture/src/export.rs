@@ -299,6 +299,18 @@ pub fn copy(window: HWND, image: &Image, png: &[u8]) -> Result<()> {
     }
 }
 
+pub fn copy_text(window: HWND, text: &str) -> Result<()> {
+    const CF_UNICODETEXT: u32 = 13;
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
+    let block = GlobalBlock::new(bytes)?;
+    unsafe {
+        let _clipboard = Clipboard::open(window)?;
+        EmptyClipboard()?;
+        block.transfer(CF_UNICODETEXT)
+    }
+}
+
 pub fn save(dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let t = unsafe { GetLocalTime() };

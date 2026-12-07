@@ -31,6 +31,7 @@ pub enum Button {
     Tool(Tool),
     Color,
     Undo,
+    Qr,
     Copy,
     Save,
     Close,
@@ -47,7 +48,12 @@ pub const TOOLS: [Button; 8] = [
     Button::Undo,
 ];
 
-pub const ACTIONS: [Button; 3] = [Button::Copy, Button::Save, Button::Close];
+/// Action bar buttons; the QR button sits left of Copy while the region holds a readable QR code.
+pub fn actions(qr: bool) -> &'static [Button] {
+    const PLAIN: [Button; 3] = [Button::Copy, Button::Save, Button::Close];
+    const WITH_QR: [Button; 4] = [Button::Qr, Button::Copy, Button::Save, Button::Close];
+    if qr { &WITH_QR } else { &PLAIN }
+}
 
 impl Button {
     fn tooltip(self) -> &'static str {
@@ -60,6 +66,7 @@ impl Button {
             Self::Tool(Tool::Redact) => "Redact (X)",
             Self::Color => "Color",
             Self::Undo => "Undo (Ctrl+Z)",
+            Self::Qr => "Copy QR content (Q)",
             Self::Copy => "Copy (Ctrl+C)",
             Self::Save => "Save (Ctrl+S)",
             Self::Close => "Close (Esc)",
@@ -233,6 +240,10 @@ pub struct View<'a> {
     pub palette: bool,
     pub hot: Option<(Button, Rect)>,
     pub tooltip: bool,
+    /// The region holds a readable QR code (shows the QR action).
+    pub qr: bool,
+    /// Replaces the size label (QR scan status).
+    pub label: Option<&'a str>,
 }
 
 pub struct Canvas<'a> {
@@ -357,9 +368,12 @@ impl<'a> Canvas<'a> {
                 .DrawRectangle(&rect(r), &self.brush, 2.0 * self.scale, None)
         };
 
-        let layout = Layout::new(r, screen, self.scale);
+        let layout = Layout::new(r, screen, self.scale, 3);
         self.panel(layout.label, BORDER);
-        self.label(&format!("{} × {} px", r.width(), r.height()), layout.label);
+        match view.label {
+            Some(text) => self.label(text, layout.label),
+            None => self.label(&format!("{} × {} px", r.width(), r.height()), layout.label),
+        }
         if let Some(layout) = view.layout {
             for (_, handle) in handles(r, (10.0 * self.scale).round() as i32, screen) {
                 self.fill(handle, 0xFFFFFF, 1.0);
@@ -374,8 +388,8 @@ impl<'a> Canvas<'a> {
             for (i, button) in TOOLS.into_iter().enumerate() {
                 self.button(layout.tool(i as i32), button, &view);
             }
-            for (i, button) in ACTIONS.into_iter().enumerate() {
-                self.button(layout.action(i as i32), button, &view);
+            for (i, button) in actions(view.qr).iter().enumerate() {
+                self.button(layout.action(i as i32), *button, &view);
             }
             if view.palette {
                 self.panel(layout.palette, BORDER);
@@ -472,6 +486,24 @@ impl<'a> Canvas<'a> {
                 line(7., -1., 8., 3.);
                 line(8., 3., 6., 7.);
                 line(6., 7., 0., 8.);
+            }
+            Button::Qr => {
+                // Three finder squares and a few modules.
+                outline(-8., -8., -2., -2.);
+                outline(2., -8., 8., -2.);
+                outline(-8., 2., -2., 8.);
+                let block = |x: f32, y: f32| {
+                    let (left, top) = at(x, y);
+                    let (right, bottom) = at(x + 2.5, y + 2.5);
+                    unsafe { self.target.FillRectangle(&D2D_RECT_F { left, top, right, bottom }, &self.brush) };
+                };
+                block(2., 2.);
+                block(5.5, 5.5);
+                block(2., 5.5);
+                block(5.5, 2.);
+                block(-6., -6.);
+                block(4., -6.);
+                block(-6., 4.);
             }
             Button::Copy => {
                 outline(-4., -4., 8., 8.);

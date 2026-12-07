@@ -393,7 +393,7 @@ fn paint(app: &mut App) {
                     x.c.text(t, R::new(cx, y, cw, 30.0), Font::Label, MUTED, Align::Left);
                     y += 34.0;
                 } else {
-                    let cols = [("Panel", cw - 300.0), ("Bar", cw - 252.0), ("Alert below", cw - 196.0), ("Tray", cw - 108.0)];
+                    let cols = [("Panel", cw - 300.0), ("Bar", cw - 252.0), ("Tray", cw - 204.0), ("Alert below", cw - 144.0)];
                     for (t, off) in cols { x.c.text(t, R::new(cx + off - 14.0, y, 76.0, 20.0), Font::Small, MUTED, if t == "Alert below" { Align::Center } else { Align::Left }); }
                     y += 22.0;
                     for (i, d) in cfg.devices.iter().enumerate() {
@@ -416,12 +416,12 @@ fn paint(app: &mut App) {
                         x.check(cx + cw - 300.0, card.cy(), d.panel, Cmd::DevPanel(i), "Show in panel");
                         x.check(cx + cw - 252.0, card.cy(), d.bar, Cmd::DevBar(i), "Show in bar");
                         // Threshold stepper
-                        let sx = cx + cw - 216.0;
+                        let sx = cx + cw - 168.0;
                         x.icon_button(R::new(sx, y + 12.0, 26.0, 28.0), Icon::Down, Cmd::DevThreshold(i, -5), "Lower threshold", d.threshold > 0);
                         let t = if d.threshold == 0 { "Off".to_string() } else { format!("{}%", d.threshold) };
                         x.c.text(&t, R::new(sx + 26.0, y, 44.0, 52.0), Font::Label, if d.threshold == 0 { MUTED } else { TEXT }, Align::Center);
                         x.icon_button(R::new(sx + 70.0, y + 12.0, 26.0, 28.0), Icon::Up, Cmd::DevThreshold(i, 5), "Raise threshold", d.threshold < 90);
-                        x.check(cx + cw - 108.0, card.cy(), d.tray, Cmd::DevTray(i), "Show in tray");
+                        x.check(cx + cw - 204.0, card.cy(), d.tray, Cmd::DevTray(i), "Show in tray");
                         x.icon_button(R::new(cx + cw - 28.0, y + 11.0, 26.0, 30.0), Icon::Trash, Cmd::DevForget(i), "Forget device", true);
                         y += 58.0;
                     }
@@ -429,8 +429,8 @@ fn paint(app: &mut App) {
             }
             PAGE_ACTIONS => {
                 x.heading(cx, y, "Actions"); y += 44.0;
-                let adds: [(u8, Icon, &str); 8] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play"), (6, Icon::Next, "Next"), (7, Icon::Capture, "Capture")];
-                let bw = (cw - 7.0 * 8.0) / 8.0;
+                let adds: [(u8, Icon, &str); 9] = [(0, Icon::Apps, "App"), (1, Icon::Folder, "Folder"), (2, Icon::Text, "Text"), (3, Icon::Image, "Image"), (4, Icon::Mute, "Mute"), (5, Icon::PlayPause, "Play"), (6, Icon::Next, "Next"), (7, Icon::Capture, "Capture"), (8, Icon::Qr, "QR")];
+                let bw = (cw - (adds.len() - 1) as f32 * 8.0) / adds.len() as f32;
                 for (i, (k, icon, name)) in adds.iter().enumerate() {
                     let r = R::new(cx + i as f32 * (bw + 8.0), y, bw, 52.0);
                     let id = x.id(Cmd::Add(*k));
@@ -466,6 +466,7 @@ fn paint(app: &mut App) {
                         Action::PlayPause => (Icon::PlayPause, "Media key".into()),
                         Action::NextTrack => (Icon::Next, "Media key".into()),
                         Action::Capture => (Icon::Capture, format!("Same as {}", cfg.capture_hotkey.text())),
+                        Action::QrScan => (Icon::Qr, "Copies the content of a QR code".into()),
                         Action::Text { text, .. } => (Icon::Text, crate::config::short(text, 70)),
                         Action::Image { path, .. } => (Icon::Image, path.clone()),
                     };
@@ -828,6 +829,7 @@ fn run(app: &mut App, cmd: Cmd) {
                 4 => { app.cfg.actions.push(Action::Mute); changed = true; }
                 5 => { app.cfg.actions.push(Action::PlayPause); changed = true; }
                 6 => { app.cfg.actions.push(Action::NextTrack); changed = true; }
+                8 => { app.cfg.actions.push(Action::QrScan); changed = true; }
                 _ => { app.cfg.actions.push(Action::Capture); changed = true; }
             }
         }

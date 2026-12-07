@@ -10,10 +10,12 @@ pub struct CaptureOptions {
     pub accent: u32,
     /// Folder for Ctrl+S (created if missing).
     pub save_dir: PathBuf,
+    /// Scan mode: drag over a QR code, its text is copied as soon as it is read.
+    pub qr_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum CaptureOutcome { Copied, Saved(PathBuf), Cancelled }
+pub enum CaptureOutcome { Copied, Saved(PathBuf), QrCopied(String), Cancelled }
 
 /// Freezes all monitors, lets the user select and annotate, returns when done.
 /// Blocking: creates its windows on the calling thread and pumps its own message loop,
@@ -26,4 +28,5 @@ mod desktop;
 mod export;
 mod geometry;
 mod overlay;
+mod qr;
 mod render;

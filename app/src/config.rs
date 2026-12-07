@@ -54,6 +54,8 @@ pub enum Action {
     PlayPause,
     NextTrack,
     Capture,
+    /// Select a QR code on screen; its content is copied.
+    QrScan,
     Text { text: String, label: String },
     /// `path` is a copy inside %APPDATA%\Glance\snippets.
     Image { path: String, label: String },
@@ -68,6 +70,7 @@ impl Action {
             Action::PlayPause => "Play / pause".into(),
             Action::NextTrack => "Next track".into(),
             Action::Capture => "Capture region".into(),
+            Action::QrScan => "Scan QR".into(),
             Action::Text { label, text } => non_empty(label).unwrap_or_else(|| short(text, 24)),
             Action::Image { label, path } => non_empty(label).unwrap_or_else(|| file_stem(path)),
         }

@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -18,13 +18,15 @@ use crate::{
     desktop::{self, Desktop},
     export::{self, ComApartment, Exporter},
     geometry::{COLORS, Handle, Layout, Point, Rect, handles},
-    render::{ACTIONS, Button, Fonts, Graphics, Mark, Shape, Surface, TOOLS, Tool, View},
+    qr,
+    render::{actions, Button, Fonts, Graphics, Mark, Shape, Surface, TOOLS, Tool, View},
 };
 
 const CLASS: PCWSTR = w!("GlanceCaptureOverlay");
 const TOOLTIP_TIMER: usize = 1;
 const TOOLTIP_DELAY_MS: u32 = 550;
 const WAKE: u32 = WM_APP;
+const QR_DONE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 static ACTIVE: Mutex<()> = Mutex::new(());
 
@@ -74,6 +76,10 @@ fn run_overlay<'a>(
         hover_since: None,
         armed: None,
         tooltip: false,
+        qr_key: None,
+        qr_text: None,
+        qr_pending: false,
+        qr_slot: Arc::new(Mutex::new(None)),
     };
     present(&mut session)?;
     session.message_loop()
@@ -196,6 +202,7 @@ enum Event {
     Key { key: u16, ctrl: bool },
     Char(u16),
     Tooltip,
+    QrReady,
     Close,
 }
 
@@ -223,6 +230,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_CHAR => Event::Char(w.0 as u16),
         WM_TIMER if w.0 == TOOLTIP_TIMER => Event::Tooltip,
         WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => Event::Close,
+        QR_DONE => Event::QrReady,
         WAKE => return LRESULT(0),
         _ => return DefWindowProcW(hwnd, message, w, l),
     };
@@ -328,6 +336,14 @@ struct Session<'a> {
     /// not land on the window under the overlay once it closes.
     armed: Option<(usize, Button)>,
     tooltip: bool,
+    /// Selection the QR result belongs to (None = nothing scanned yet).
+    qr_key: Option<(usize, Rect)>,
+    /// Text of the QR code in `qr_key`, once read.
+    qr_text: Option<String>,
+    /// A scan of `qr_key` is still running.
+    qr_pending: bool,
+    /// Filled by the scan thread: (selection scanned, result) of the last finished scan.
+    qr_slot: Arc<Mutex<Option<((usize, Rect), Option<String>)>>>,
 }
 
 impl Session<'_> {
@@ -407,6 +423,20 @@ impl Session<'_> {
                     }
                 }
             }
+            Event::QrReady => {
+                let done = self.qr_slot.lock().ok().and_then(|mut slot| slot.take());
+                redraw = false;
+                if let Some((key, text)) = done {
+                    if self.qr_key == Some(key) {
+                        self.qr_text = text;
+                        self.qr_pending = false;
+                        if self.opts.qr_only && self.qr_text.is_some() {
+                            return self.button(Button::Qr);
+                        }
+                        redraw = true;
+                    }
+                }
+            }
             Event::Move(point) => redraw = self.mouse_move(index, point),
             Event::Up(point) => {
                 if let Some((monitor, button)) = self.armed.take() {
@@ -423,7 +453,7 @@ impl Session<'_> {
             }
             Event::Down(point) => {
                 if let Some(button) = self.mouse_down(index, point) {
-                    if matches!(button, Button::Copy | Button::Save | Button::Close) {
+                    if matches!(button, Button::Qr | Button::Copy | Button::Save | Button::Close) {
                         self.armed = Some((index, button));
                         unsafe { let _ = SetCapture(self.screens[index].window.0); }
                     } else if let Some(outcome) = self.button(button)? {
@@ -439,7 +469,7 @@ impl Session<'_> {
                     self.release_mouse();
                 } else if ctrl {
                     match key {
-                        67 | 83 if self.selection.is_some() && self.drag.is_none() => {
+                        67 | 83 if self.selection.is_some() && self.drag.is_none() && !self.opts.qr_only => {
                             return self.button(if key == 67 {
                                 Button::Copy
                             } else {
@@ -454,7 +484,10 @@ impl Session<'_> {
                         }
                         _ => redraw = false,
                     }
-                } else if self.text.is_none() && self.drag.is_none() && self.selection.is_some() {
+                } else if self.text.is_none() && self.drag.is_none() && self.selection.is_some() && !self.opts.qr_only {
+                    if key == 81 && self.qr_text.is_some() {
+                        return self.button(Button::Qr);
+                    }
                     let tool = match key {
                         80 => Some(Tool::Pen),
                         76 => Some(Tool::Line),
@@ -499,8 +532,13 @@ impl Session<'_> {
                 session.selection
             };
             let layout = selection
-                .filter(|s| s.monitor == index && !s.rect.empty() && session.drag.is_none())
-                .map(|s| Layout::new(s.rect, area, screen.scale));
+                .filter(|s| s.monitor == index && !s.rect.empty() && session.drag.is_none() && !session.opts.qr_only)
+                .map(|s| Layout::new(s.rect, area, screen.scale, session.actions().len() as i32));
+            let label = if session.opts.qr_only && session.drag.is_none() && session.qr_key.is_some() {
+                Some(if session.qr_pending { "Reading QR…" } else { "No QR code found" })
+            } else {
+                None
+            };
             let view = selection.filter(|s| s.monitor == index).map(|s| {
                 let (marks, pending) = match session.drag.as_ref().map(|drag| &drag.kind) {
                     Some(DragKind::Select(_)) => (&[][..], None),
@@ -522,6 +560,8 @@ impl Session<'_> {
                         .filter(|hot| hot.monitor == index)
                         .map(|hot| (hot.button, hot.rect)),
                     tooltip: session.tooltip,
+                    qr: session.qr_text.is_some() && !session.opts.qr_only,
+                    label,
                 }
             });
             screen
@@ -621,8 +661,40 @@ impl Session<'_> {
     fn layout(&self, index: usize) -> Option<Layout> {
         let screen = &self.screens[index];
         self.selection
-            .filter(|s| s.monitor == index)
-            .map(|s| Layout::new(s.rect, screen.desktop.area(), screen.scale))
+            .filter(|s| s.monitor == index && !self.opts.qr_only)
+            .map(|s| Layout::new(s.rect, screen.desktop.area(), screen.scale, self.actions().len() as i32))
+    }
+
+    fn actions(&self) -> &'static [Button] {
+        actions(self.qr_text.is_some() && !self.opts.qr_only)
+    }
+
+    /// Reads a QR code in the current selection on a worker thread; `Event::QrReady` brings the result.
+    fn scan_qr(&mut self) {
+        let Some(s) = self.selection else { return };
+        let key = (s.monitor, s.rect);
+        if self.qr_key == Some(key) {
+            return;
+        }
+        self.qr_key = Some(key);
+        self.qr_text = None;
+        self.qr_pending = true;
+        let screen = &self.screens[s.monitor];
+        let (w, h, grey) = qr::grey(&screen.desktop.pixels, screen.desktop.bounds.width(), s.rect);
+        let slot = self.qr_slot.clone();
+        let window = screen.window.0 .0 as isize;
+        let spawned = std::thread::Builder::new().name("capture-qr".into()).spawn(move || {
+            let text = qr::decode(w, h, &grey);
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some((key, text));
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(window as _)), QR_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+        if spawned.is_err() {
+            self.qr_pending = false;
+        }
     }
 
     fn hit_button(&self, index: usize, point: Point) -> Option<Hot> {
@@ -633,7 +705,7 @@ impl Session<'_> {
         TOOLS
             .into_iter()
             .zip((0..).map(|i| layout.tool(i)))
-            .chain(ACTIONS.into_iter().zip((0..).map(|i| layout.action(i))))
+            .chain(self.actions().iter().copied().zip((0..).map(|i| layout.action(i))))
             .find(|(_, rect)| rect.contains(point))
             .map(|(button, rect)| Hot {
                 monitor: index,
@@ -708,6 +780,7 @@ impl Session<'_> {
         let area = self.screens[index].desktop.area();
         let point = area.clamp(point);
         let (rect, kind) = match self.selection.filter(|s| s.monitor == index) {
+            Some(_) if self.opts.qr_only => (Rect::from_drag(point, point), DragKind::Select(point)),
             Some(s) if self.hit_handle(s, point).is_some() => (
                 s.rect,
                 DragKind::Resize {
@@ -795,12 +868,14 @@ impl Session<'_> {
                 self.marks.clear();
                 self.redo.clear();
                 self.tool = None;
+                self.scan_qr();
             }
             DragKind::Move { .. } | DragKind::Resize { .. } => {
                 self.selection = Some(Selection {
                     monitor: index,
                     rect: drag.rect,
                 });
+                self.scan_qr();
             }
             DragKind::Draw { mark, .. } => {
                 let valid = match mark.shape {
@@ -821,6 +896,14 @@ impl Session<'_> {
     fn button(&mut self, button: Button) -> Result<Option<CaptureOutcome>, String> {
         match button {
             Button::Close => return Ok(Some(CaptureOutcome::Cancelled)),
+            Button::Qr => {
+                let (Some(text), Some(s)) = (self.qr_text.clone(), self.selection) else {
+                    return Ok(None);
+                };
+                export::copy_text(self.screens[s.monitor].window.0, &text)
+                    .map_err(|e| format!("Copy QR content: {e}"))?;
+                return Ok(Some(CaptureOutcome::QrCopied(text)));
+            }
             Button::Copy | Button::Save => {
                 self.finish_text();
                 let Some(s) = self.selection else {
@@ -923,6 +1006,7 @@ mod tests {
             default_color: 0xE5484D,
             accent: 0x72DDB5,
             save_dir: Default::default(),
+            qr_only: false,
         };
         for _ in 0..2 {
             let mut windows = Vec::new();
