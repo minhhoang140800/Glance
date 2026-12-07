@@ -815,10 +815,8 @@ impl App {
             Some(Ok(glance_capture::CaptureOutcome::Text { .. })) => {
                 let text = self.ocr_result.lock().unwrap().take().unwrap_or_else(|| Err("No text found".into()));
                 match text.and_then(|t| actions::copy_text(self.main, &t).map(|_| t)) {
-                    Ok(t) => {
-                        let line = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                        self.push_toast(Toast { kind: ToastKind::Info, title: "Text copied".into(), line: crate::config::short(&line, 40) });
-                    }
+                    // The text itself stays off the screen (it may be a password or a code).
+                    Ok(t) => self.push_toast(Toast { kind: ToastKind::Info, title: "Text copied".into(), line: format!("{} characters on the clipboard", t.chars().count()) }),
                     Err(e) => self.push_toast(Toast { kind: ToastKind::Warning, title: "Copy text".into(), line: crate::config::short(&e, 40) }),
                 }
             }

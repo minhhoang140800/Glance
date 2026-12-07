@@ -2,11 +2,15 @@
 //! process from `<install dir>\ocr` and exits when done, so Glance itself stays small.
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Longest side handed to Tesseract after upscaling.
 const MAX_SIDE: u32 = 6000;
+/// Longest a recognition may take (both layout passes together).
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 fn dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -45,33 +49,44 @@ fn prepare(width: u32, height: u32, grey: &[u8]) -> (u32, u32, Vec<u8>) {
 pub fn extract(width: u32, height: u32, grey: &[u8]) -> Result<String, String> {
     if width == 0 || height == 0 { return Err("Empty selection".into()); }
     let dir = dir().ok_or("Text recognition is not installed")?;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let (w, h, px) = prepare(width, height, grey);
-    let input = std::env::temp_dir().join(format!("glance-ocr-{}.pgm", std::process::id()));
+    // The image goes through stdin, so the selection never lands on disk.
     let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
     pgm.extend_from_slice(&px);
-    std::fs::write(&input, &pgm).map_err(|e| format!("Cannot write the image: {e}"))?;
-    let run = |psm: &str| {
-        Command::new(dir.join("tesseract.exe"))
-            .arg(&input).arg("stdout")
-            .args(["-l", "vie+eng", "--psm", psm, "-c", "preserve_interword_spaces=1", "--tessdata-dir"])
+    let pgm = std::sync::Arc::new(pgm);
+    let deadline = started + TIMEOUT;
+    let run = |psm: &str| -> Result<String, String> {
+        let mut child = Command::new(dir.join("tesseract.exe"))
+            .args(["stdin", "stdout", "-l", "vie+eng", "--psm", psm, "-c", "preserve_interword_spaces=1", "--tessdata-dir"])
             .arg(dir.join("tessdata"))
-            .stdin(Stdio::null()).stderr(Stdio::null())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .spawn()
+            .map_err(|e| format!("Cannot start text recognition: {e}"))?;
+        let stdin = child.stdin.take();
+        let data = pgm.clone();
+        let writer = std::thread::spawn(move || { if let Some(mut i) = stdin { let _ = i.write_all(&data); } });
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || { let mut out = Vec::new(); if let Some(mut o) = stdout { let _ = o.read_to_end(&mut out); } out });
+        // A stuck Tesseract must not keep the capture busy: stop it after the deadline.
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => { let _ = child.kill(); let _ = child.wait(); let _ = writer.join(); let _ = reader.join(); return Err("Text recognition took too long".into()); }
+            }
+        }
+        let _ = writer.join();
+        let out = reader.join().unwrap_or_default();
+        Ok(String::from_utf8_lossy(&out).trim_matches(|c: char| c.is_whitespace() || c == '\u{c}').to_string())
     };
     // Automatic page layout first; a single uniform block when that finds nothing (short labels).
     let mut text = String::new();
     for psm in ["3", "6"] {
-        match run(psm) {
-            Ok(out) => {
-                text = String::from_utf8_lossy(&out.stdout).trim_matches(|c: char| c.is_whitespace() || c == '\u{c}').to_string();
-                if !text.is_empty() { break; }
-            }
-            Err(e) => { let _ = std::fs::remove_file(&input); return Err(format!("Cannot start text recognition: {e}")); }
-        }
+        text = run(psm)?;
+        if !text.is_empty() { break; }
     }
-    let _ = std::fs::remove_file(&input);
     crate::log(&format!("ocr: {width}x{height} -> {w}x{h}, {} chars in {} ms", text.chars().count(), started.elapsed().as_millis()));
     if text.is_empty() { Err("No text found".into()) } else { Ok(text) }
 }
