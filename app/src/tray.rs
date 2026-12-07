@@ -253,6 +253,9 @@ pub fn render(face: &TrayFace) -> HICON {
 
 /// Glance mark from the pixel-tuned assets (white for dark taskbars, charcoal for light ones).
 fn logo_icon(size: i32, light: bool) -> HICON {
+    // Same icon as the app (dark tile, G, mint bar): the exe's icon resource 1 at the tray size.
+    let app = unsafe { LoadImageW(Some(crate::win::hinstance()), PCWSTR(1 as _), IMAGE_ICON, size, size, IMAGE_FLAGS(0)) };
+    if let Ok(h) = app { if !h.is_invalid() { return HICON(h.0); } }
     const DARK_TB: [(i32, &[u8]); 4] = [(16, include_bytes!("../../assets/tray-16.png")), (20, include_bytes!("../../assets/tray-20.png")), (24, include_bytes!("../../assets/tray-24.png")), (32, include_bytes!("../../assets/tray-32.png"))];
     const LIGHT_TB: [(i32, &[u8]); 4] = [(16, include_bytes!("../../assets/tray-dark-16.png")), (20, include_bytes!("../../assets/tray-dark-20.png")), (24, include_bytes!("../../assets/tray-dark-24.png")), (32, include_bytes!("../../assets/tray-dark-32.png"))];
     let set = if light { &LIGHT_TB } else { &DARK_TB };

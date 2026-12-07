@@ -28,6 +28,8 @@ pub struct Sensors {
     cpu_source: TempSource,
     gpu_temp: gpu::GpuTemp,
     gpu_source: TempSource,
+    /// Last time the GPU was looked up again because it gave no reading.
+    gpu_reopened: std::time::Instant,
 }
 
 impl Sensors {
@@ -47,6 +49,7 @@ impl Sensors {
             cpu_source,
             gpu_temp,
             gpu_source,
+            gpu_reopened: std::time::Instant::now(),
         }
     }
 
@@ -73,13 +76,24 @@ impl Sensors {
 
     /// Temperature of the main (discrete if present) GPU in degrees C.
     pub fn gpu_temp(&mut self) -> Option<f32> {
-        let temperature = self.gpu_temp.read();
+        let mut temperature = self.gpu_temp.read();
+        // The driver may not be ready when Glance starts with Windows: look the GPU up again each minute.
+        if temperature.is_none() && self.gpu_reopened.elapsed() >= std::time::Duration::from_secs(60) {
+            self.gpu_reopened = std::time::Instant::now();
+            self.gpu_temp = gpu::GpuTemp::open();
+            temperature = self.gpu_temp.read();
+        }
         self.gpu_source = if temperature.is_some() {
             TempSource::Ok
         } else {
             TempSource::Unsupported
         };
         temperature
+    }
+
+    /// One line for the log: which GPU is read and which backends opened.
+    pub fn gpu_info(&self) -> String {
+        self.gpu_temp.describe()
     }
 
     pub fn gpu_temp_source(&self) -> TempSource {

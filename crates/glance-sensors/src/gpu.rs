@@ -63,6 +63,15 @@ impl GpuTemp {
         }
     }
 
+    pub(crate) fn describe(&self) -> String {
+        let Some(desc) = self.main.as_ref() else { return "no GPU adapter".into() };
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        let kmt = self.adapter.as_ref().map(|a| match a.temperature() { Some(t) => format!("{t:.1}"), None => "none".into() });
+        let vendor = self.vendor.get().map(|v| v.as_ref().map(|v| v.temperature()));
+        format!("{name} vendor {:04x}, kmt {:?}, vendor backend {:?}, nvidia {}", desc.VendorId, kmt, vendor, self.nvidia_count)
+    }
+
     pub(crate) fn has_backend(&self) -> bool {
         self.adapter.is_some()
             || self

@@ -123,8 +123,10 @@ fn metrics_loop(shared: Arc<Shared>, notify: impl Fn()) {
     let mut last_temp = Instant::now() - Duration::from_secs(60);
     // Prime the CPU counter so the first visible sample has a value.
     let _ = sensors.cpu_load();
-    let _ = sensors.gpu_temp();
+    let first_gpu = sensors.gpu_temp();
     crate::log(&format!("sensors: new {m0:.1} -> {m1:.1} MB, after first reads {:.1} MB", crate::private_mb()));
+    crate::log(&format!("gpu: {} -> {first_gpu:?}", sensors.gpu_info()));
+    let mut gpu_logged = first_gpu.is_some();
     {
         let mut s = shared.snap.lock().unwrap();
         s.cpu_temp_src = Some(sensors.cpu_temp_source());
@@ -149,6 +151,10 @@ fn metrics_loop(shared: Arc<Shared>, notify: impl Fn()) {
             if mask & 1 != 0 { s.cpu = cpu.or(s.cpu); }
             if let Some(r) = ram { s.ram = r.or(s.ram); }
             if let Some((c, g)) = temps {
+                if g.is_some() != gpu_logged && mask & 8 != 0 {
+                    gpu_logged = g.is_some();
+                    crate::log(&format!("gpu: {} -> {g:?}", sensors.gpu_info()));
+                }
                 s.cpu_temp = c;
                 s.gpu_temp = g;
                 s.cpu_temp_src = Some(sensors.cpu_temp_source());
