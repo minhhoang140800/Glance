@@ -21,6 +21,11 @@ pub const MUTED: u32 = 0x8C95A3;
 pub const MINT: u32 = 0x72DDB5;
 pub const ORANGE: u32 = 0xF5A524;
 pub const RED: u32 = 0xE5484D;
+/// Faint vertical separator between values (white at about 7% on BG).
+pub const SEP: u32 = 0x25282D;
+/// Neutral fill of a level meter and its track.
+pub const METER: u32 = 0x6B7482;
+pub const TRACK: u32 = 0x252A32;
 
 pub fn rgb(c: u32) -> D2D1_COLOR_F { rgba(c, 1.0) }
 pub fn rgba(c: u32, a: f32) -> D2D1_COLOR_F {
@@ -71,7 +76,7 @@ pub fn factories() -> std::rc::Rc<Factories> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Font { Value, ValueSmall, Label, Small, Title, Tiny }
+pub enum Font { Value, ValueSmall, Label, Small, Title, Tiny, Big }
 
 pub struct Canvas {
     pub rt: ID2D1RenderTarget,
@@ -91,6 +96,7 @@ fn make_format(dw: &IDWriteFactory, font: Font) -> IDWriteTextFormat {
         Font::Small => (12.0, DWRITE_FONT_WEIGHT_NORMAL),
         Font::Title => (16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
         Font::Tiny => (11.0, DWRITE_FONT_WEIGHT_NORMAL),
+        Font::Big => (22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
     };
     unsafe {
         let tf = dw

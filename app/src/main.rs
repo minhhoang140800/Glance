@@ -9,6 +9,7 @@ mod elevate;
 mod gfx;
 mod imageio;
 mod keyhook;
+mod preview;
 mod settings;
 mod state;
 mod taskstrip;
@@ -50,6 +51,12 @@ pub fn private_mb() -> f64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    // glance.exe --preview <folder>: sample panel and bar as PNG files.
+    if let Some(i) = args.iter().position(|a| a == "--preview") {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        if let Err(e) = preview::run(args.get(i + 1).map(String::as_str).unwrap_or("preview")) { eprintln!("preview: {e}"); std::process::exit(1); }
+        return;
+    }
     // glance.exe --diag: writes controller diagnostics to the Desktop and opens them (Glance may keep running).
     if args.iter().any(|a| a == "--diag") {
         let desktop = std::env::var("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")).unwrap_or_default();

@@ -441,10 +441,16 @@ impl App {
                 }
             }
         } else {
+            // Height changes (devices come and go): a panel in the lower half grows upwards.
             let r = win::window_rect(hwnd);
-            (r.left, r.top, win::dpi_of(hwnd) / 96.0)
+            let s = win::dpi_of(hwnd) / 96.0;
+            let m = win::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let new_h = (h_dip * s).round() as i32;
+            let y = if (r.top + r.bottom) / 2 > (m.rect.top + m.rect.bottom) / 2 { r.bottom - new_h } else { r.top };
+            (r.left, y, s)
         };
         let (w, h) = ((w_dip * scale).round() as i32, (h_dip * scale).round() as i32);
+        let (x, y) = win::clamp_to_monitor(x, y, w, h);
         win::place(hwnd, x, y, w, h, true, false);
         self.panel.resize_canvas();
         self.panel.size = (w_dip, h_dip);
@@ -457,7 +463,7 @@ impl App {
         self.refresh(false);
         // The bar and the panel never show together: the panel opens where the bar was.
         let bar_rect = if win::is_visible(self.bar.hwnd) { Some(win::window_rect(self.bar.hwnd)) } else { None };
-        if bar_rect.is_some() { win::hide(self.bar.hwnd); self.bar_swapped = true; }
+        if bar_rect.is_some() { win::hide(self.bar.hwnd); self.bar_swapped = true; crate::log("bar hidden: panel opened"); }
         self.layout_panel(true);
         if let Some(b) = bar_rect {
             let r = win::window_rect(self.panel.hwnd);
@@ -622,6 +628,7 @@ impl App {
         let should_hide = self.cfg.hide_on_fullscreen && self.cfg.bar_visible && full.contains(&bar_mon);
         if should_hide && !self.fullscreen_hidden {
             self.fullscreen_hidden = true;
+            crate::log(&format!("bar hidden: full-screen window on its monitor (foreground: {})", win::class_of(unsafe { GetForegroundWindow() })));
             win::hide(self.bar.hwnd);
             self.update_demand();
         } else if !should_hide && self.fullscreen_hidden {

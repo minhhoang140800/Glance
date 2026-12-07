@@ -9,6 +9,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS: PCWSTR = w!("GlanceWindow");
 
+/// Window class name (for log lines).
+pub fn class_of(h: HWND) -> String {
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut cls) };
+    String::from_utf16_lossy(&cls[..n.max(0) as usize])
+}
+
 pub fn hinstance() -> HINSTANCE { unsafe { GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default() } }
 
 pub fn register_class(proc_: WNDPROC) {

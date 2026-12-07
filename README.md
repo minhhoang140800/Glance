@@ -2,11 +2,11 @@
 
 A small Windows tray app: machine metrics, wireless device batteries, quick actions and region capture.
 
-- **Panel** (`Ctrl+Shift+G` or the tray icon): CPU, memory, CPU/GPU temperature, device batteries, action buttons.
+- **Panel** (`Ctrl+Shift+G` or the tray icon): CPU, memory, CPU/GPU temperature with level meters (amber above 90% load or from 80 °C, red at 100% load), device batteries, action buttons.
 - **Compact bar**: always-on-top strip with the metrics you pick; click the logo to open the panel. Hides when an app is full screen.
 - **Device batteries**: mice, keyboards, headsets and controllers through the BatteryHub drivers. Low-battery notice per device, the chosen device's percentage in the tray.
 - **Actions**: open an app or folder, mute, play/pause, next track, capture, scan QR (drag over a QR code, its content is copied), and snippets (click to copy a text or an image).
-- **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close. When the region holds a QR code, a QR button appears left of Copy (`Q`) and copies its content.
+- **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close (also before anything is selected). When the region holds a QR code, a QR button appears left of Copy (`Q`) and copies its content.
 - **Updates**: Settings › About & updates › Check for updates / Update now (GitHub Releases).
 
 ## Install

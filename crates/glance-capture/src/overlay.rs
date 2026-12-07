@@ -7,7 +7,7 @@ use windows::{
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{Error, PCWSTR, Result as WinResult, w},
@@ -25,6 +25,8 @@ use crate::{
 const CLASS: PCWSTR = w!("GlanceCaptureOverlay");
 const TOOLTIP_TIMER: usize = 1;
 const TOOLTIP_DELAY_MS: u32 = 550;
+/// Watches Esc while Windows keeps the keyboard on another app (foreground lock).
+const ESC_TIMER: usize = 2;
 const WAKE: u32 = WM_APP;
 const QR_DONE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -79,6 +81,7 @@ fn run_overlay<'a>(
         qr_key: None,
         qr_text: None,
         qr_pending: false,
+        esc_down: false,
         qr_slot: Arc::new(Mutex::new(Vec::new())),
     };
     present(&mut session)?;
@@ -202,6 +205,7 @@ enum Event {
     Key { key: u16, ctrl: bool },
     Char(u16),
     Tooltip,
+    EscPoll,
     QrReady,
     Close,
 }
@@ -229,6 +233,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         },
         WM_CHAR => Event::Char(w.0 as u16),
         WM_TIMER if w.0 == TOOLTIP_TIMER => Event::Tooltip,
+        WM_TIMER if w.0 == ESC_TIMER => Event::EscPoll,
         WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => Event::Close,
         QR_DONE => Event::QrReady,
         WAKE => return LRESULT(0),
@@ -342,6 +347,8 @@ struct Session<'a> {
     qr_text: Option<String>,
     /// A scan of `qr_key` is still running.
     qr_pending: bool,
+    /// Esc state at the last poll (edge detection).
+    esc_down: bool,
     /// Filled by the scan threads: (selection scanned, result) per finished scan.
     qr_slot: Arc<Mutex<Vec<((usize, Rect), Option<String>)>>>,
 }
@@ -360,7 +367,24 @@ impl Session<'_> {
             for screen in &self.screens {
                 let _ = ShowWindow(screen.window.0, SW_SHOWNOACTIVATE);
             }
-            let _ = SetForegroundWindow(self.screens[active].window.0);
+            // Windows only lets the foreground app hand over the keyboard: join its input queue for the
+            // switch, so Esc works before the first click.
+            let target = self.screens[active].window.0;
+            // Clear the "pressed since last call" bit left from before the capture opened.
+            let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+            SetTimer(Some(target), ESC_TIMER, 50, None);
+            let window = GetForegroundWindow();
+            let foreground = GetWindowThreadProcessId(window, None);
+            let me = GetCurrentThreadId();
+            // A hung app could block the switch; then Esc relies on the timer alone.
+            let attached = foreground != 0 && foreground != me && !IsHungAppWindow(window).as_bool()
+                && AttachThreadInput(me, foreground, true).as_bool();
+            let _ = SetForegroundWindow(target);
+            let _ = BringWindowToTop(target);
+            let _ = SetFocus(Some(target));
+            if attached {
+                let _ = AttachThreadInput(me, foreground, false);
+            }
         }
         for index in 0..self.screens.len() {
             self.paint(index)?;
@@ -427,13 +451,26 @@ impl Session<'_> {
                 // Finished scans queue up; only the one for the current selection counts.
                 let done = self.qr_slot.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                 redraw = false;
-                if let Some((key, text)) = done.into_iter().rev().find(|(key, _)| self.qr_key == Some(*key)) {
+                if let Some((_, text)) = done.into_iter().rev().find(|(key, _)| self.qr_key == Some(*key)) {
                     self.qr_text = text;
                     self.qr_pending = false;
                     if self.opts.qr_only && self.qr_text.is_some() && self.drag.is_none() {
                         return self.button(Button::Qr);
                     }
                     redraw = true;
+                }
+            }
+            Event::EscPoll => {
+                redraw = false;
+                let ours = self.screens.iter().any(|s| s.window.0 == unsafe { GetForegroundWindow() });
+                let state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
+                let down = state & 0x8000 != 0;
+                // Bit 0: pressed since the last call (catches a tap shorter than one poll).
+                let pressed = (down && !self.esc_down) || (!down && state & 1 != 0);
+                self.esc_down = down;
+                // Only needed while another window has the keyboard; otherwise WM_KEYDOWN handles Esc.
+                if pressed && !ours {
+                    return self.process(index, Event::Key { key: VK_ESCAPE.0, ctrl: false });
                 }
             }
             Event::Move(point) => redraw = self.mouse_move(index, point),
