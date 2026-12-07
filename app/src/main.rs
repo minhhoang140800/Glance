@@ -9,6 +9,7 @@ mod elevate;
 mod gfx;
 mod imageio;
 mod keyhook;
+mod ocr;
 mod preview;
 mod settings;
 mod state;

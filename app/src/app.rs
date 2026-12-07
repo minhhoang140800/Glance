@@ -73,6 +73,8 @@ pub struct App {
     capturing: bool,
     panel_before_capture: bool,
     capture_result: Arc<Mutex<Option<Result<glance_capture::CaptureOutcome, String>>>>,
+    /// Text read by "Copy text" (OCR runs on the capture thread after the overlay closes).
+    ocr_result: Arc<Mutex<Option<Result<String, String>>>>,
     wm_taskbar_created: u32,
     last_hide: Instant,
     open_started: Option<Instant>,
@@ -156,6 +158,7 @@ pub fn run(shared: Arc<Shared>) {
         capturing: false,
         panel_before_capture: false,
         capture_result: Arc::new(Mutex::new(None)),
+        ocr_result: Arc::new(Mutex::new(None)),
         wm_taskbar_created: taskbar_created,
         last_hide: Instant::now() - Duration::from_secs(5),
         open_started: None,
@@ -298,7 +301,7 @@ impl App {
 
     /// Rebuilds the view from config + snapshot and repaints what is visible.
     pub fn refresh(&mut self, layout: bool) {
-        let snap = self.shared.snapshot();
+        let mut snap = self.shared.snapshot();
         // Register devices seen for the first time, so Settings can list and order them.
         let mut cfg_changed = false;
         for d in &snap.devices {
@@ -309,6 +312,7 @@ impl App {
                 cfg_changed = true;
             }
         }
+        self.cfg.apply_labels(&mut snap);
         let mut v = View { pinned: self.cfg.pinned, ..Default::default() };
         for t in &self.cfg.metrics {
             let item = views::metric_item(t.kind, &snap);
@@ -391,12 +395,13 @@ impl App {
     }
 
     fn evaluate_alerts(&mut self) {
-        let snap = {
+        let mut snap = {
             let mut s = self.shared.snap.lock().unwrap();
             if !s.fresh_poll { return; }
             s.fresh_poll = false;
             s.clone()
         };
+        self.cfg.apply_labels(&mut snap);
         let mut fired = std::mem::take(&mut self.cfg.alerts_fired);
         let before = fired.clone();
         for d in snap.devices.iter().filter(|d| !d.stale) {
@@ -609,6 +614,7 @@ impl App {
 
     /// The taskbar is topmost too and wins z-order when clicked: put our windows back on top.
     fn keep_on_top(&self) {
+        let mut raised = false;
         for h in [self.bar.hwnd, self.panel.hwnd] {
             if !win::is_visible(h) { continue; }
             let r = win::window_rect(h);
@@ -616,6 +622,15 @@ impl App {
             let over_taskbar = r.bottom > work.bottom || r.top < work.top || r.left < work.left || r.right > work.right;
             if over_taskbar {
                 unsafe { let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+                raised = true;
+            }
+        }
+        // Raising the panel or bar would put it over an open tooltip or toast (it closed "after a second").
+        if raised {
+            for h in [self.toast.hwnd, self.tip.hwnd] {
+                if win::is_visible(h) {
+                    unsafe { let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+                }
             }
         }
     }
@@ -760,6 +775,7 @@ impl App {
         if self.toast_data.is_some() { win::hide(self.toast.hwnd); }
         let opts = glance_capture::CaptureOptions { default_color: self.cfg.pen_color, accent: gfx::MINT, save_dir: self.cfg.save_dir(), qr_only };
         let result = self.capture_result.clone();
+        let ocr_result = self.ocr_result.clone();
         let main = self.main.0 as isize;
         let delay = if from_panel { 180 } else { 30 };
         std::thread::Builder::new().name("capture".into()).spawn(move || {
@@ -769,7 +785,12 @@ impl App {
                 use windows::Win32::System::Com::*;
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            let r = std::panic::catch_unwind(|| glance_capture::run(&opts)).unwrap_or_else(|_| Err("capture crashed".into()));
+            let mut r = std::panic::catch_unwind(|| glance_capture::run(&opts)).unwrap_or_else(|_| Err("capture crashed".into()));
+            if let Ok(glance_capture::CaptureOutcome::Text { width, height, grey }) = &mut r {
+                let text = crate::ocr::extract(*width, *height, grey);
+                *ocr_result.lock().unwrap() = Some(text);
+                *grey = Vec::new();
+            }
             *result.lock().unwrap() = Some(r);
             unsafe { let _ = PostMessageW(Some(HWND(main as _)), WM_APP_CAPTURE_DONE, WPARAM(0), LPARAM(0)); }
         }).ok();
@@ -790,6 +811,16 @@ impl App {
                 let host = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("");
                 let line = if !host.is_empty() && !link.contains(char::is_whitespace) { link.to_string() } else { "Content is on the clipboard".into() };
                 self.push_toast(Toast { kind: ToastKind::Info, title: "QR copied".into(), line: crate::config::short(&line, 40) });
+            }
+            Some(Ok(glance_capture::CaptureOutcome::Text { .. })) => {
+                let text = self.ocr_result.lock().unwrap().take().unwrap_or_else(|| Err("No text found".into()));
+                match text.and_then(|t| actions::copy_text(self.main, &t).map(|_| t)) {
+                    Ok(t) => {
+                        let line = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                        self.push_toast(Toast { kind: ToastKind::Info, title: "Text copied".into(), line: crate::config::short(&line, 40) });
+                    }
+                    Err(e) => self.push_toast(Toast { kind: ToastKind::Warning, title: "Copy text".into(), line: crate::config::short(&e, 40) }),
+                }
             }
             Some(Ok(glance_capture::CaptureOutcome::Copied)) => {
                 self.push_toast(Toast { kind: ToastKind::Info, title: "Copied".into(), line: "Image is on the clipboard".into() });

@@ -195,6 +195,14 @@ pub struct Image {
 }
 
 impl Image {
+    /// (width, height, 8-bit grey pixels) for text recognition.
+    pub fn grey(&self) -> (u32, u32, Vec<u8>) {
+        let grey = self.pixels.chunks_exact(4)
+            .map(|p| ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8) as u8)
+            .collect();
+        (self.width, self.height, grey)
+    }
+
     /// Burns an opaque block of `color` (0xRRGGBB) into the BGRA pixels.
     fn redact(&mut self, mask: Rect, color: u32) {
         let bgra = [(color & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, ((color >> 16) & 0xFF) as u8, 255];

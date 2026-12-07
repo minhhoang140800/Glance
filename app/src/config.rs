@@ -37,11 +37,13 @@ pub struct DeviceCfg {
     pub tray: bool,
     /// Icon chosen by the user (a kind name such as "gamepad"); None = from the device kind.
     pub icon: Option<String>,
+    /// Name given by the user in Settings; None = the name the device reports.
+    pub label: Option<String>,
 }
 
 impl Default for DeviceCfg {
     fn default() -> Self {
-        DeviceCfg { key: String::new(), name: String::new(), kind: "other".into(), panel: true, bar: false, threshold: 20, tray: false, icon: None }
+        DeviceCfg { key: String::new(), name: String::new(), kind: "other".into(), panel: true, bar: false, threshold: 20, tray: false, icon: None, label: None }
     }
 }
 
@@ -253,6 +255,13 @@ impl Config {
     }
 
     pub fn device(&self, key: &str) -> Option<&DeviceCfg> { self.devices.iter().find(|d| d.key == key) }
+
+    /// Shows the names given in Settings instead of the reported ones.
+    pub fn apply_labels(&self, snap: &mut crate::state::Snapshot) {
+        for d in &mut snap.devices {
+            if let Some(l) = self.device(&d.key).and_then(|c| c.label.as_deref()).filter(|l| !l.trim().is_empty()) { d.name = l.trim().to_string(); }
+        }
+    }
 }
 
 #[cfg(test)]

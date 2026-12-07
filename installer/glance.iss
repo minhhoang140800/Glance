@@ -1,10 +1,16 @@
 ; Glance installer: one setup .exe for Windows x64.
-; Build: scripts/build-installer.sh (passes /DAppVersion). Redistributables: scripts/fetch-redist.sh.
+; Build: scripts/build-installer.sh (passes /DAppVersion). Fetch dependencies with
+; scripts/fetch-redist.sh and scripts/fetch-ocr.py.
 #ifndef AppVersion
   #error Pass /DAppVersion=<workspace version> from scripts/build-installer.sh.
 #endif
 #define PawnDir "redist\pawnio"
 #define HavePawnIO FileExists(SourcePath + PawnDir + "\PawnIO_setup.exe")
+
+#define OcrDir "redist\ocr"
+#if !FileExists(SourcePath + OcrDir + "\tesseract.exe") || !FileExists(SourcePath + OcrDir + "\tessdata\vie.traineddata") || !FileExists(SourcePath + OcrDir + "\tessdata\eng.traineddata")
+  #error Missing OCR redistributables. Run python scripts/fetch-ocr.py before building Glance.
+#endif
 
 [Setup]
 AppId={{2A550C96-9395-42AC-94B7-93EC64C15126}
@@ -55,6 +61,8 @@ Name: "sensordriver"; Description: "Install the PawnIO sensor driver (CPU temper
 Source: "..\target\release\glance.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: RegisterTasks
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 Source: "..\third_party\batteryhub\LICENSE"; DestDir: "{app}\licenses"; DestName: "BatteryHub-LICENSE.txt"
+Source: "{#OcrDir}\*"; DestDir: "{app}\ocr"; Excludes: "\licenses"; Flags: recursesubdirs ignoreversion
+Source: "{#OcrDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: recursesubdirs ignoreversion
 #if HavePawnIO
 Source: "{#PawnDir}\IntelMSR.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion
 Source: "{#PawnDir}\AMDFamily17.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion

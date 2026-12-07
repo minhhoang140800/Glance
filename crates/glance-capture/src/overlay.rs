@@ -489,7 +489,7 @@ impl Session<'_> {
             }
             Event::Down(point) => {
                 if let Some(button) = self.mouse_down(index, point) {
-                    if matches!(button, Button::Qr | Button::Copy | Button::Save | Button::Close) {
+                    if matches!(button, Button::Text | Button::Qr | Button::Copy | Button::Save | Button::Close) {
                         self.armed = Some((index, button));
                         unsafe { let _ = SetCapture(self.screens[index].window.0); }
                     } else if let Some(outcome) = self.button(button)? {
@@ -523,6 +523,9 @@ impl Session<'_> {
                 } else if self.text.is_none() && self.drag.is_none() && self.selection.is_some() && !self.opts.qr_only {
                     if key == 81 && self.qr_text.is_some() {
                         return self.button(Button::Qr);
+                    }
+                    if key == 79 {
+                        return self.button(Button::Text);
                     }
                     let tool = match key {
                         80 => Some(Tool::Pen),
@@ -939,6 +942,19 @@ impl Session<'_> {
                 export::copy_text(self.screens[s.monitor].window.0, &text)
                     .map_err(|e| format!("Copy QR content: {e}"))?;
                 return Ok(Some(CaptureOutcome::QrCopied(text)));
+            }
+            Button::Text => {
+                self.finish_text();
+                let Some(s) = self.selection else {
+                    return Ok(None);
+                };
+                let screen = &self.screens[s.monitor];
+                let image = self
+                    .exporter
+                    .flatten((&self.graphics, &screen.fonts, screen.scale), &screen.desktop, s.rect, &self.marks)
+                    .map_err(|e| format!("Flatten capture: {e}"))?;
+                let (width, height, grey) = image.grey();
+                return Ok(Some(CaptureOutcome::Text { width, height, grey }));
             }
             Button::Copy | Button::Save => {
                 self.finish_text();

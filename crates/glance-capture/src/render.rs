@@ -31,6 +31,7 @@ pub enum Button {
     Tool(Tool),
     Color,
     Undo,
+    Text,
     Qr,
     Copy,
     Save,
@@ -48,10 +49,10 @@ pub const TOOLS: [Button; 8] = [
     Button::Undo,
 ];
 
-/// Action bar buttons; the QR button sits left of Copy while the region holds a readable QR code.
+/// Action bar buttons (Copy text between Save and Close); the QR button sits left of Copy while the region holds a readable QR code.
 pub fn actions(qr: bool) -> &'static [Button] {
-    const PLAIN: [Button; 3] = [Button::Copy, Button::Save, Button::Close];
-    const WITH_QR: [Button; 4] = [Button::Qr, Button::Copy, Button::Save, Button::Close];
+    const PLAIN: [Button; 4] = [Button::Copy, Button::Save, Button::Text, Button::Close];
+    const WITH_QR: [Button; 5] = [Button::Qr, Button::Copy, Button::Save, Button::Text, Button::Close];
     if qr { &WITH_QR } else { &PLAIN }
 }
 
@@ -67,6 +68,7 @@ impl Button {
             Self::Color => "Color",
             Self::Undo => "Undo (Ctrl+Z)",
             Self::Qr => "Copy QR content (Q)",
+            Self::Text => "Copy text (O)",
             Self::Copy => "Copy (Ctrl+C)",
             Self::Save => "Save (Ctrl+S)",
             Self::Close => "Close (Esc)",
@@ -486,6 +488,19 @@ impl<'a> Canvas<'a> {
                 line(7., -1., 8., 3.);
                 line(8., 3., 6., 7.);
                 line(6., 7., 0., 8.);
+            }
+            Button::Text => {
+                // Scan corners around two lines of text.
+                line(-9., -5., -9., -9.);
+                line(-9., -9., -5., -9.);
+                line(5., -9., 9., -9.);
+                line(9., -9., 9., -5.);
+                line(9., 5., 9., 9.);
+                line(9., 9., 5., 9.);
+                line(-5., 9., -9., 9.);
+                line(-9., 9., -9., 5.);
+                line(-4., -2., 4., -2.);
+                line(-4., 2.5, 2., 2.5);
             }
             Button::Qr => {
                 // Three finder squares and a few modules.

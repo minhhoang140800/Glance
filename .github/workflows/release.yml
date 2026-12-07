@@ -111,6 +111,10 @@ jobs:
         shell: bash
         run: bash scripts/fetch-redist.sh
 
+      - name: Fetch OCR redistributables
+        shell: pwsh
+        run: python scripts/fetch-ocr.py
+
       - name: Build release installer and checksum
         shell: bash
         run: bash scripts/build-installer.sh

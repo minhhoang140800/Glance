@@ -4,9 +4,9 @@ A small Windows tray app: machine metrics, wireless device batteries, quick acti
 
 - **Panel** (`Ctrl+Shift+G` or the tray icon): CPU, memory, CPU/GPU temperature with level meters (amber above 90% load or from 80 °C, red at 100% load), device batteries, action buttons.
 - **Compact bar**: always-on-top strip with the metrics you pick; click the logo to open the panel. Hides when an app is full screen.
-- **Device batteries**: mice, keyboards, headsets and controllers through the BatteryHub drivers. Low-battery notice per device, the chosen device's percentage in the tray.
+- **Device batteries**: mice, keyboards, headsets and controllers through the BatteryHub drivers. Low-battery notice per device, the chosen device's percentage in the tray. Click a device name in Settings › Devices to rename it.
 - **Actions**: open an app or folder, mute, play/pause, next track, capture, scan QR (drag over a QR code, its content is copied), and snippets (click to copy a text or an image).
-- **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close (also before anything is selected). When the region holds a QR code, a QR button appears left of Copy (`Q`) and copies its content.
+- **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close (also before anything is selected). When the region holds a QR code, a QR button appears left of Copy (`Q`) and copies its content. Copy text (`O`, between Save and Close) reads Vietnamese and English text in the region with Tesseract OCR (bundled, runs only while reading).
 - **Updates**: Settings › About & updates › Check for updates / Update now (GitHub Releases).
 
 ## Install
@@ -26,6 +26,7 @@ Windows x64, Git Bash, Rust GNU, WinLibs MinGW-w64 (MSVCRT) and Inno Setup 6. Se
 ```bash
 source scripts/env.sh
 bash scripts/fetch-redist.sh          # PawnIO setup + modules, SHA-256 checked
+python scripts/fetch-ocr.py           # Tesseract + vie/eng data (MSYS2 packages), SHA-256 checked
 cargo test --workspace
 bash scripts/build-installer.sh       # dist/Glance-Setup-<version>.exe + .sha256
 ```

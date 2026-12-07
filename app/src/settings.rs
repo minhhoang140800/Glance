@@ -14,7 +14,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_LIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const PAGE_GENERAL: usize = 0;
@@ -32,7 +32,11 @@ const ROW: f32 = 48.0;
 
 thread_local! {
     static EDIT_HWNDS: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    static RENAME_HWND: Cell<isize> = const { Cell::new(0) };
 }
+
+/// Posted to the Settings window by the device-name field: wParam 1 = keep (Enter), 0 = cancel (Esc).
+const WM_RENAME_DONE: u32 = WM_APP + 40;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Cmd {
@@ -54,6 +58,7 @@ enum Cmd {
     DevTray(usize),
     TrayStyle(bool),
     DevIcon(usize),
+    DevRename(usize),
     DevMove(usize, bool),
     DevForget(usize),
     NewDevices,
@@ -73,6 +78,9 @@ enum Cmd {
 
 struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
 
+/// One-line field over a device name in Settings › Devices.
+struct Rename { index: usize, edit: HWND, font: HFONT }
+
 pub struct Settings {
     pub surface: Surface,
     pub page: usize,
@@ -85,6 +93,7 @@ pub struct Settings {
     row_drag: Option<RowDrag>,
     message: Option<(String, bool)>,
     editor: Option<Editor>,
+    rename: Option<Rename>,
     autostart: Option<bool>,
 }
 
@@ -97,11 +106,12 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, autostart: crate::elevate::autostart_enabled() }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled() }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
         hwnd == self.surface.hwnd || self.editor.as_ref().map(|e| e.label == hwnd || e.text == hwnd).unwrap_or(false)
+            || self.rename.as_ref().map(|r| r.edit == hwnd).unwrap_or(false)
     }
 
     pub fn show(&mut self) {
@@ -165,6 +175,44 @@ impl Settings {
         win::invalidate(hwnd);
     }
 
+    fn close_rename(&mut self) {
+        if let Some(r) = self.rename.take() {
+            RENAME_HWND.with(|c| c.set(0));
+            unsafe {
+                let _ = SetFocus(Some(self.surface.hwnd));
+                let _ = DestroyWindow(r.edit);
+                let _ = DeleteObject(r.font.into());
+            }
+        }
+    }
+
+    fn open_rename(&mut self, index: usize, name: &str) {
+        self.close_rename();
+        let hwnd = self.surface.hwnd;
+        let s = win::dpi_of(hwnd) / 96.0;
+        let t = win::wide(name);
+        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let edit = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR(t.as_ptr()), style, 0, 0, 10, 10, Some(hwnd), None, Some(win::hinstance()), None).unwrap_or_default() };
+        let face = win::wide("Segoe UI");
+        let font = unsafe { CreateFontW(-((13.0 * s) as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr())) };
+        unsafe {
+            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(60)), None);
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowTheme(edit, w!("DarkMode_CFD"), PCWSTR::null());
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let _ = SetFocus(Some(edit));
+        }
+        RENAME_HWND.with(|c| c.set(edit.0 as isize));
+        self.rename = Some(Rename { index, edit, font });
+        win::invalidate(hwnd);
+    }
+
+    fn place_rename(&self, r: R) {
+        let Some(e) = &self.rename else { return };
+        let s = win::dpi_of(self.surface.hwnd) / 96.0;
+        unsafe { let _ = SetWindowPos(e.edit, None, (r.x * s) as i32, (r.y * s) as i32, (r.w * s) as i32, (r.h * s) as i32, SWP_NOZORDER | SWP_NOACTIVATE); }
+    }
+
     fn place_editor(&self, label_r: R, text_r: R) {
         let Some(e) = &self.editor else { return };
         let s = win::dpi_of(self.surface.hwnd) / 96.0;
@@ -189,6 +237,19 @@ fn edit_text(h: HWND) -> String {
 
 /// Ctrl+A in the snippet editor; Tab moves between its two fields.
 pub fn pre_translate(msg: &MSG) -> bool {
+    let r = RENAME_HWND.with(|c| c.get());
+    if r != 0 && msg.hwnd.0 as isize == r && msg.message == WM_KEYDOWN {
+        let vk = msg.wParam.0;
+        if vk == VK_RETURN.0 as usize || vk == VK_ESCAPE.0 as usize {
+            let keep = vk == VK_RETURN.0 as usize;
+            unsafe { let _ = PostMessageW(GetParent(msg.hwnd).ok(), WM_RENAME_DONE, WPARAM(keep as usize), LPARAM(0)); }
+            return true;
+        }
+        if vk == 'A' as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            unsafe { SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+            return true;
+        }
+    }
     let (l, t) = EDIT_HWNDS.with(|c| c.get());
     if l == 0 { return false; }
     let h = msg.hwnd.0 as isize;
@@ -279,6 +340,8 @@ fn paint(app: &mut App) {
     let message = st.message.clone();
     let autostart = st.autostart;
     let editor_open = st.editor.is_some();
+    let renaming = st.rename.as_ref().map(|r| r.index);
+    let mut rename_rect = None;
     let drag = st.row_drag.filter(|d| d.active);
     let mut rows: Vec<(u8, usize, R)> = Vec::new();
     let mut editor_rects = None;
@@ -406,12 +469,23 @@ fn paint(app: &mut App) {
                         if x.hot(icon_id) { x.c.fill(ir, 7.0, CARD_HOVER); }
                         x.c.icon(Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), ir.cx(), ir.cy(), 20.0, TEXT);
                         x.hits.push(Hit { id: icon_id, r: ir, tip: "Change icon".into(), focusable: true });
-                        let name = if d.name.is_empty() { d.key.clone() } else { d.name.clone() };
+                        let name = d.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| if d.name.is_empty() { d.key.clone() } else { d.name.clone() });
                         let sub = match live {
                             Some(v) => { let it = views::device_item(v, d.threshold); format!("{}{}", it.value, if v.stale { " · last read" } else if v.charging { " · charging" } else { "" }) }
                             None => "Not seen recently".into(),
                         };
-                        x.c.text(&crate::config::short(&name, 30), R::new(cx + 46.0, y + 6.0, cw - 360.0 + 4.0, 22.0), Font::Label, TEXT, Align::Left);
+                        // Click the name to rename the device (empty = the name it reports).
+                        let nr = R::new(cx + 42.0, y + 5.0, cw - 352.0, 24.0);
+                        if renaming == Some(i) {
+                            x.c.fill(nr, 6.0, 0x0E0F14);
+                            x.c.stroke(nr, 6.0, MINT, 1.0);
+                            rename_rect = Some(R::new(nr.x + 6.0, nr.y + 4.0, nr.w - 12.0, nr.h - 7.0));
+                        } else {
+                            let name_id = x.id(Cmd::DevRename(i));
+                            if x.hot(name_id) { x.c.fill(nr, 6.0, CARD_HOVER); }
+                            x.c.text(&crate::config::short(&name, 30), R::new(cx + 46.0, y + 6.0, cw - 360.0 + 4.0, 22.0), Font::Label, TEXT, Align::Left);
+                            x.hits.push(Hit { id: name_id, r: nr, tip: "Rename".into(), focusable: true });
+                        }
                         x.c.text(&sub, R::new(cx + 46.0, y + 26.0, cw - 360.0, 18.0), Font::Small, MUTED, Align::Left);
                         x.check(cx + cw - 300.0, card.cy(), d.panel, Cmd::DevPanel(i), "Show in panel");
                         x.check(cx + cw - 252.0, card.cy(), d.bar, Cmd::DevBar(i), "Show in bar");
@@ -537,6 +611,7 @@ fn paint(app: &mut App) {
     st.content_h = content_h;
     st.rows = rows;
     if let Some((l, t)) = editor_rects { st.place_editor(l, t); }
+    match rename_rect { Some(r) => st.place_rename(r), None => st.close_rename() }
     unsafe { let _ = EndPaint(hwnd, &ps); }
 }
 
@@ -559,6 +634,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
     if hwnd != st.surface.hwnd { return None; } // EDIT children: default handling
     match msg {
         WM_PAINT => { paint(app); Some(LRESULT(0)) }
+        WM_RENAME_DONE => { finish_rename(app, wp.0 == 1); Some(LRESULT(0)) }
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_SIZE => { st.surface.resize_canvas(); None }
         WM_DPICHANGED => {
@@ -601,6 +677,9 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
+            // A click anywhere else keeps the name being typed.
+            if st.rename.is_some() { finish_rename(app, true); }
+            let st = app.settings.as_mut()?;
             let (x, y) = win::lparam_xy(lp);
             st.surface.pressed = st.surface.id_at(x, y);
             if let Id::S(n) = st.surface.pressed {
@@ -671,6 +750,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         }
         WM_CLOSE => {
             st.close_editor();
+            st.close_rename();
             st.message = None;
             st.capturing_key = None;
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
@@ -727,7 +807,7 @@ fn run(app: &mut App, cmd: Cmd) {
     let mut message: Option<(String, bool)> = None;
     let cmd_kind = if matches!(cmd, Cmd::ActMove(..) | Cmd::ActRemove(_) | Cmd::DevMove(..) | Cmd::DevForget(_) | Cmd::MetricMove(..)) { ListEdit::Yes } else { ListEdit::No };
     match cmd {
-        Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); } s.page = p; s.scroll = 0.0; s.message = None; } changed = false; }
+        Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } changed = false; }
         Cmd::Autostart => {
             let cur = app.settings.as_ref().and_then(|s| s.autostart).unwrap_or(false);
             if crate::elevate::set_autostart(!cur) {
@@ -787,6 +867,11 @@ fn run(app: &mut App, cmd: Cmd) {
                 let pos = DEVICE_ICONS.iter().position(|k| *k == cur).map(|p| p + 1).unwrap_or(0);
                 d.icon = Some(DEVICE_ICONS[pos % DEVICE_ICONS.len()].to_string());
             }
+        }
+        Cmd::DevRename(i) => {
+            let name = app.cfg.devices.get(i).map(|d| d.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| if d.name.is_empty() { d.key.clone() } else { d.name.clone() }));
+            if let (Some(name), Some(s)) = (name, app.settings.as_mut()) { s.open_rename(i, &name); }
+            changed = false;
         }
         Cmd::DevMove(i, up) => swap(&mut app.cfg.devices, i, up),
         Cmd::DevForget(i) => {
@@ -858,7 +943,7 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
     }
     if matches!(cmd_kind, ListEdit::Yes) {
-        if let Some(s) = app.settings.as_mut() { s.close_editor(); s.surface.focus = None; }
+        if let Some(s) = app.settings.as_mut() { s.close_editor(); s.close_rename(); s.surface.focus = None; }
     }
     if let Some(m) = message { set_message(app, m.0, m.1); }
     if changed { after_change(app); }
@@ -886,8 +971,23 @@ fn reorder(app: &mut App, d: RowDrag, to: usize) {
         1 => shift(&mut app.cfg.devices, d.from, to),
         _ => shift(&mut app.cfg.actions, d.from, to),
     }
-    if let Some(s) = app.settings.as_mut() { s.close_editor(); s.surface.focus = None; }
+    if let Some(s) = app.settings.as_mut() { s.close_editor(); s.close_rename(); s.surface.focus = None; }
     after_change(app);
+}
+
+/// Ends renaming a device: keeps the typed name (empty or the reported name = no custom name) or drops it.
+fn finish_rename(app: &mut App, keep: bool) {
+    let Some(s) = app.settings.as_mut() else { return };
+    let Some(r) = s.rename.as_ref() else { return };
+    let (index, text) = (r.index, edit_text(r.edit).trim().to_string());
+    s.close_rename();
+    if keep {
+        if let Some(d) = app.cfg.devices.get_mut(index) {
+            d.label = if text.is_empty() || text == d.name { None } else { Some(text) };
+        }
+        after_change(app);
+    }
+    if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
 }
 
 fn set_message(app: &mut App, m: String, warn: bool) {
