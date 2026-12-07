@@ -79,7 +79,7 @@ fn run_overlay<'a>(
         qr_key: None,
         qr_text: None,
         qr_pending: false,
-        qr_slot: Arc::new(Mutex::new(None)),
+        qr_slot: Arc::new(Mutex::new(Vec::new())),
     };
     present(&mut session)?;
     session.message_loop()
@@ -342,8 +342,8 @@ struct Session<'a> {
     qr_text: Option<String>,
     /// A scan of `qr_key` is still running.
     qr_pending: bool,
-    /// Filled by the scan thread: (selection scanned, result) of the last finished scan.
-    qr_slot: Arc<Mutex<Option<((usize, Rect), Option<String>)>>>,
+    /// Filled by the scan threads: (selection scanned, result) per finished scan.
+    qr_slot: Arc<Mutex<Vec<((usize, Rect), Option<String>)>>>,
 }
 
 impl Session<'_> {
@@ -424,17 +424,16 @@ impl Session<'_> {
                 }
             }
             Event::QrReady => {
-                let done = self.qr_slot.lock().ok().and_then(|mut slot| slot.take());
+                // Finished scans queue up; only the one for the current selection counts.
+                let done = self.qr_slot.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                 redraw = false;
-                if let Some((key, text)) = done {
-                    if self.qr_key == Some(key) {
-                        self.qr_text = text;
-                        self.qr_pending = false;
-                        if self.opts.qr_only && self.qr_text.is_some() {
-                            return self.button(Button::Qr);
-                        }
-                        redraw = true;
+                if let Some((key, text)) = done.into_iter().rev().find(|(key, _)| self.qr_key == Some(*key)) {
+                    self.qr_text = text;
+                    self.qr_pending = false;
+                    if self.opts.qr_only && self.qr_text.is_some() && self.drag.is_none() {
+                        return self.button(Button::Qr);
                     }
+                    redraw = true;
                 }
             }
             Event::Move(point) => redraw = self.mouse_move(index, point),
@@ -685,8 +684,8 @@ impl Session<'_> {
         let window = screen.window.0 .0 as isize;
         let spawned = std::thread::Builder::new().name("capture-qr".into()).spawn(move || {
             let text = qr::decode(w, h, &grey);
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some((key, text));
+            if let Ok(mut queue) = slot.lock() {
+                queue.push((key, text));
             }
             unsafe {
                 let _ = PostMessageW(Some(HWND(window as _)), QR_DONE, WPARAM(0), LPARAM(0));

@@ -777,7 +777,11 @@ impl App {
                 self.push_toast(Toast { kind: ToastKind::Info, title: "Saved".into(), line: crate::config::short(&shown, 40) });
             }
             Some(Ok(glance_capture::CaptureOutcome::QrCopied(text))) => {
-                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                // Show links only; other content (Wi-Fi passwords, codes) stays off the screen.
+                let link = text.trim();
+                let lower = link.to_ascii_lowercase();
+                let host = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("");
+                let line = if !host.is_empty() && !link.contains(char::is_whitespace) { link.to_string() } else { "Content is on the clipboard".into() };
                 self.push_toast(Toast { kind: ToastKind::Info, title: "QR copied".into(), line: crate::config::short(&line, 40) });
             }
             Some(Ok(glance_capture::CaptureOutcome::Copied)) => {
