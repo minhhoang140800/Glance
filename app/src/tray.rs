@@ -314,11 +314,11 @@ fn text_pixels(size: i32, text: &str, rgb: u32) -> Option<Vec<u32>> {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return None };
         let old = SelectObject(dc, bmp.into());
-        // Digits 5/8 of the icon tall (10 px at 100%): between the clock's digits and the tray glyphs,
-        // the same for one or two digits; only longer text ("100") gets smaller to fit the width.
+        // Digits half the icon tall (8 px at 100%), as tall as the taskbar clock's digits, in its regular
+        // Segoe UI; the same for one or two digits, only "100" gets smaller to fit the width.
         // Segoe UI digits are about 0.7 em tall.
-        let mut height = ((size as f32 * 0.625) / 0.7).round() as i32;
-        let face: Vec<u16> = "Segoe UI Semilight".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut height = ((size as f32 * 0.5) / 0.7).round() as i32;
+        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
         let w: Vec<u16> = text.encode_utf16().collect();
         let fit = w.clone();
         let mut font = HFONT::default();

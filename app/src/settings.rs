@@ -811,6 +811,11 @@ fn pick(folder: bool, filter: &[(&str, &str)], title: &str) -> Option<String> {
     }
 }
 
+/// Name shown for an image snippet: the picked file's name (the stored copy is renamed).
+fn image_name(src: &str) -> String {
+    std::path::Path::new(src).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// Copies an image into %APPDATA%\Glance\snippets so the snippet survives the original moving.
 fn store_image(src: &str) -> Result<String, String> {
     crate::imageio::load_bgra(src)?;
@@ -916,7 +921,7 @@ fn run(app: &mut App, cmd: Cmd) {
                 Some(Action::Image { .. }) => app.defer(move || {
                     if let Some(p) = pick(false, &IMG_FILTER, "Choose an image") {
                         let r = store_image(&p);
-                        with_app(|a| { match r { Ok(stored) => if let Some(Action::Image { path, .. }) = a.cfg.actions.get_mut(i) { *path = stored; }, Err(e) => set_message(a, e, true) } after_change(a); });
+                        with_app(|a| { match r { Ok(stored) => if let Some(Action::Image { path, label }) = a.cfg.actions.get_mut(i) { *path = stored; *label = image_name(&p); }, Err(e) => set_message(a, e, true) } after_change(a); });
                     }
                 }),
                 _ => {}
@@ -932,7 +937,7 @@ fn run(app: &mut App, cmd: Cmd) {
                 3 => app.defer(|| {
                     if let Some(p) = pick(false, &IMG_FILTER, "Choose an image") {
                         let r = store_image(&p);
-                        with_app(|a| { match r { Ok(stored) => a.cfg.actions.push(Action::Image { path: stored, label: String::new() }), Err(e) => set_message(a, e, true) } after_change(a); });
+                        with_app(|a| { match r { Ok(stored) => a.cfg.actions.push(Action::Image { path: stored, label: image_name(&p) }), Err(e) => set_message(a, e, true) } after_change(a); });
                     }
                 }),
                 4 => { app.cfg.actions.push(Action::Mute); changed = true; }

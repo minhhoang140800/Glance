@@ -1,5 +1,5 @@
 //! Low-battery notification rule.
-//! - Notify once when a fresh reading is at or below the device threshold.
+//! - Notify once when a fresh reading is below the device threshold ("Alert below"; same as the amber colour).
 //! - Re-arm only after the battery is charging or climbs to threshold + REARM_MARGIN, so a level that
 //!   wobbles 20 -> 21 -> 20 does not notify twice.
 //! - Sleeping, disconnected or unknown readings never notify (they are not fresh data).
@@ -19,7 +19,7 @@ pub fn evaluate(key: &str, r: Reading, threshold: u8, fired: &mut Vec<String>) -
         if was_fired { fired.retain(|k| k != key); }
         return false;
     }
-    if p <= threshold && !was_fired {
+    if p < threshold && !was_fired {
         fired.push(key.to_string());
         return true;
     }
@@ -35,8 +35,9 @@ mod tests {
     fn notifies_once_at_threshold() {
         let mut f = Vec::new();
         assert!(!evaluate("pad", r(25), 20, &mut f));
-        assert!(evaluate("pad", r(20), 20, &mut f));
-        assert!(!evaluate("pad", r(19), 20, &mut f));
+        assert!(!evaluate("pad", r(20), 20, &mut f), "20% is not below 20%");
+        assert!(evaluate("pad", r(19), 20, &mut f));
+        assert!(!evaluate("pad", r(18), 20, &mut f));
         assert!(!evaluate("pad", r(12), 20, &mut f));
     }
 

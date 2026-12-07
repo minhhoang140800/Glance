@@ -31,7 +31,7 @@ fn sample(cpu: f32, used_gb: f64, cpu_t: f32, gpu_t: Option<f32>) -> View {
         v.bar_metrics.push(m.clone());
         v.metrics.push(m);
     }
-    for (d, th) in [(device("Logitech G304 Lightspeed", "mouse", 90), 20), (device("Headset", "headset", 18), 20)] {
+    for (d, th) in [(device("Logitech G304 Lightspeed", "mouse", 90), 20), (device("Headset", "headset", 18), 20), (device("Controller", "gamepad", 4), 20)] {
         let it = views::device_item(&d, th);
         v.devices.push(it.clone());
         if d.kind == "mouse" { v.bar_devices.push(it); }

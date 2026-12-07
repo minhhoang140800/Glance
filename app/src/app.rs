@@ -375,8 +375,8 @@ impl App {
             let Some(d) = snap.devices.iter().find(|d| d.key == c.key) else { continue };
             // The percentage icon has room for the digits only ("100" still fits).
             let text = match (d.percent, &d.level_text) { (Some(p), _) => p.to_string(), (None, Some(t)) => t.chars().take(1).collect(), _ => "–".into() };
-            let low = d.percent.map(|p| c.threshold > 0 && p <= c.threshold).unwrap_or(false);
-            let color = if d.charging && !d.stale { gfx::MINT } else if low { gfx::ORANGE } else { 0 };
+            let alert = views::battery_alert(d.percent, d.level_text.as_deref(), c.threshold, d.charging && !d.stale);
+            let color = if d.charging && !d.stale { gfx::MINT } else if alert > 0 { views::alert_color(alert, 0) } else { 0 };
             let tip = format!("{} {}{}", d.name, match d.percent { Some(p) => format!("{p}%"), None => d.level_text.clone().unwrap_or_default() }, if d.charging && !d.stale { " (charging)" } else { "" });
             list.push(crate::tray::TrayDevice { key: c.key.clone(), icon: views::device_icon(&self.cfg, &c.key, &d.kind), text, color, tip });
         }

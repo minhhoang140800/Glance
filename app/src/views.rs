@@ -39,7 +39,7 @@ fn load_alert(pct: f32) -> u8 { let p = pct.round(); if p >= 100.0 { 2 } else if
 /// Temperatures: warning from 80 °C.
 fn temp_alert(t: f32) -> u8 { if t.round() >= 80.0 { 1 } else { 0 } }
 #[derive(Clone, Debug)]
-pub struct DeviceItem { pub icon: Icon, pub name: String, pub value: String, pub level: Option<f32>, pub charging: bool, pub low: bool, pub stale: bool, pub tip: String }
+pub struct DeviceItem { pub icon: Icon, pub name: String, pub value: String, pub level: Option<f32>, pub charging: bool, pub low: bool, pub alert: u8, pub stale: bool, pub tip: String }
 #[derive(Clone, Debug)]
 pub struct ActionItem { pub icon: Icon, pub hicon: Option<HICON>, pub tip: String, pub active: bool, pub flash: bool, pub image: Option<String> }
 
@@ -125,14 +125,27 @@ pub fn clock(unix: u64) -> String {
     if today { format!("{:02}:{:02}", local.wHour, local.wMinute) } else { format!("{}/{} {:02}:{:02}", local.wDay, local.wMonth, local.wHour, local.wMinute) }
 }
 
+/// Battery colour step: 1 (amber) below the device's "Alert below" threshold, 2 (red) below 5%.
+pub fn battery_alert(percent: Option<u8>, level_text: Option<&str>, threshold: u8, charging: bool) -> u8 {
+    if charging { return 0; }
+    match (percent, level_text) {
+        (Some(p), _) if p < 5 => 2,
+        (Some(p), _) if threshold > 0 && p < threshold => 1,
+        (Some(_), _) => 0,
+        (None, Some(t)) if t.eq_ignore_ascii_case("critical") => 2,
+        (None, Some(t)) if t.eq_ignore_ascii_case("low") => 1,
+        _ => 0,
+    }
+}
+
 pub fn device_item(d: &DeviceView, threshold: u8) -> DeviceItem {
     let value = match (d.percent, &d.level_text) {
         (Some(p), _) => format!("{p}%"),
         (None, Some(t)) => t.clone(),
         _ => "—".into(),
     };
-    let low = d.percent.map(|p| threshold > 0 && p <= threshold && !d.charging).unwrap_or(false)
-        || d.level_text.as_deref().map(|t| t.eq_ignore_ascii_case("low") || t.eq_ignore_ascii_case("critical")).unwrap_or(false);
+    let alert = battery_alert(d.percent, d.level_text.as_deref(), threshold, d.charging);
+    let low = alert > 0;
     let mut tip = d.name.clone();
     if !d.via.is_empty() { tip += &format!(" · {}", d.via); }
     tip += "\n";
@@ -144,7 +157,7 @@ pub fn device_item(d: &DeviceView, threshold: u8) -> DeviceItem {
         if d.percent.is_some() || d.level_text.is_some() { tip += &format!("\nLast read {} · {state}", clock(d.read_at)); } else { tip += &format!("\n{state}"); }
     }
     let name = if d.name.is_empty() { d.key.clone() } else { d.name.clone() };
-    DeviceItem { icon: Icon::for_kind(&d.kind), name, value, level: d.percent.map(|p| p as f32 / 100.0), charging: d.charging && !d.stale, low, stale: d.stale, tip }
+    DeviceItem { icon: Icon::for_kind(&d.kind), name, value, level: d.percent.map(|p| p as f32 / 100.0), charging: d.charging && !d.stale, low, alert, stale: d.stale, tip }
 }
 
 /// Devices in config order first, then new ones (when "show new devices" is on).
@@ -171,6 +184,8 @@ const PAD: f32 = 16.0;
 const HEADER_H: f32 = 44.0;
 const METRICS_H: f32 = 66.0;
 const DEV_ROW: f32 = 34.0;
+/// Width of the battery level meter under a device's percentage.
+const DEV_METER_W: f32 = 36.0;
 const SECTION: f32 = 8.0;
 const BTN_W: f32 = 44.0;
 const BTN_H: f32 = 40.0;
@@ -263,13 +278,16 @@ pub fn draw_panel(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id, focu
             let row = R::new(PAD, y + i as f32 * DEV_ROW, inner, DEV_ROW);
             let id = Id::Device(i as u8);
             if hover == id || focus == id { c.fill(R::new(row.x - 6.0, row.y + 1.0, row.w + 12.0, row.h - 2.0), 8.0, CARD_HOVER); }
-            let col = if d.low { ORANGE } else { MUTED };
-            c.icon(d.icon, row.x + 9.0, row.cy(), 18.0, if d.low { ORANGE } else { MUTED });
+            let col = alert_color(d.alert, MUTED);
+            c.icon(d.icon, row.x + 9.0, row.cy(), 18.0, col);
+            // Percentage over a 3 px level meter (grey; amber below the alert threshold, red below 5%).
             let vw = c.measure(&d.value, Font::Label);
+            let mw = vw.max(DEV_METER_W);
             let bolt = if d.charging { 14.0 } else { 0.0 };
-            c.text(&d.name, R::new(row.x + 30.0, row.y, row.w - 30.0 - vw - bolt - 12.0, row.h), Font::Label, if d.stale { MUTED } else { TEXT }, Align::Left);
-            c.text(&d.value, R::new(row.right() - vw - 2.0, row.y, vw + 2.0, row.h), Font::Label, col, Align::Right);
-            if d.charging { c.icon(Icon::Bolt, row.right() - vw - 9.0, row.cy(), 12.0, MINT); }
+            c.text(&d.name, R::new(row.x + 30.0, row.y, row.w - 30.0 - mw - bolt - 12.0, row.h), Font::Label, if d.stale { MUTED } else { TEXT }, Align::Left);
+            c.text(&d.value, R::new(row.right() - vw - 2.0, row.y - 3.0, vw + 2.0, row.h), Font::Label, col, Align::Right);
+            if let Some(l) = d.level { meter(c, R::new(row.right() - mw, row.cy() + 8.0, mw, 3.0), l, d.alert); }
+            if d.charging { c.icon(Icon::Bolt, row.right() - mw - 9.0, row.cy(), 12.0, MINT); }
             if focus == id { focus_ring(c, R::new(row.x - 6.0, row.y + 1.0, row.w + 12.0, row.h - 2.0), 8.0); }
             hits.push(Hit { id, r: row, tip: d.tip.clone(), focusable: true });
         }
@@ -314,8 +332,8 @@ fn bar_items(v: &View) -> Vec<BarItem> {
         items.push((m.icon, m.value.clone(), m.color(), false, m.tip.clone(), Id::Metric(i as u8), m.level, m.alert));
     }
     for (i, d) in v.bar_devices.iter().enumerate() {
-        let col = if d.low { ORANGE } else if d.stale { MUTED } else { TEXT };
-        items.push((d.icon, d.value.clone(), col, d.charging, d.tip.clone(), Id::Device(i as u8), d.level, u8::from(d.low)));
+        let col = if d.alert > 0 { alert_color(d.alert, TEXT) } else if d.stale { MUTED } else { TEXT };
+        items.push((d.icon, d.value.clone(), col, d.charging, d.tip.clone(), Id::Device(i as u8), d.level, d.alert));
     }
     items
 }
@@ -401,5 +419,20 @@ pub fn draw_tip(c: &mut Canvas, text: &str) {
     let (w, _) = tip_size(text);
     for (i, l) in text.lines().enumerate() {
         c.text(l, R::new(11.0, 6.0 + i as f32 * 18.0, w - 20.0, 18.0), if i == 0 { Font::Label } else { Font::Small }, if i == 0 { TEXT } else { MUTED }, Align::Left);
+    }
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::battery_alert;
+    #[test]
+    fn amber_below_threshold_red_below_5() {
+        assert_eq!(battery_alert(Some(20), None, 20, false), 0);
+        assert_eq!(battery_alert(Some(19), None, 20, false), 1);
+        assert_eq!(battery_alert(Some(5), None, 20, false), 1);
+        assert_eq!(battery_alert(Some(4), None, 20, false), 2);
+        assert_eq!(battery_alert(Some(4), None, 0, false), 2, "red even with alerts off");
+        assert_eq!(battery_alert(Some(3), None, 20, true), 0, "charging");
+        assert_eq!(battery_alert(None, Some("Critical"), 20, false), 2);
     }
 }
