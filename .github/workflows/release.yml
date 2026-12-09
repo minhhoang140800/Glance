@@ -36,7 +36,23 @@ jobs:
           }
           "name=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
 
+      - name: Skip if release assets already uploaded
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          $assets = gh release view $env:RELEASE_TAG --repo ${{ github.repository }} --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and ($assets -contains 'Glance-Setup.exe')) {
+            Write-Host "Release $env:RELEASE_TAG already has Glance-Setup.exe; skipping CI build."
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+
       - uses: actions/checkout@v4
+        if: steps.check.outputs.exists != 'true'
         env:
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.autocrlf
@@ -47,6 +63,7 @@ jobs:
 
       - name: Match tag to workspace version
         id: version
+        if: steps.check.outputs.exists != 'true'
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.name }}
@@ -59,6 +76,7 @@ jobs:
           echo "number=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust GNU host
+        if: steps.check.outputs.exists != 'true'
         shell: pwsh
         run: |
           rustup default stable-x86_64-pc-windows-gnu
@@ -66,6 +84,7 @@ jobs:
           rustc -vV
 
       - name: Install WinLibs MinGW-w64
+        if: steps.check.outputs.exists != 'true'
         shell: pwsh
         run: |
           # Pin the MSVCRT build to match the local GNU host and linker.
@@ -86,11 +105,13 @@ jobs:
       # Compiled dependencies from earlier runs. Tag runs can only read caches saved on main (and their
       # own tag), so cache-warm.yml saves one on every push to main with the same shared key.
       - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.exists != 'true'
         with:
           shared-key: glance-windows
           save-if: false
 
       - name: Find or install Inno Setup
+        if: steps.check.outputs.exists != 'true'
         shell: pwsh
         run: |
           $paths = @(
@@ -108,18 +129,22 @@ jobs:
           (Split-Path -Parent $iscc) >> $env:GITHUB_PATH
 
       - name: Fetch PawnIO redistributables
+        if: steps.check.outputs.exists != 'true'
         shell: bash
         run: bash scripts/fetch-redist.sh
 
       - name: Fetch OCR redistributables
+        if: steps.check.outputs.exists != 'true'
         shell: pwsh
         run: python scripts/fetch-ocr.py
 
       - name: Build release installer and checksum
+        if: steps.check.outputs.exists != 'true'
         shell: bash
         run: bash scripts/build-installer.sh
 
       - name: Upload to GitHub Releases
+        if: steps.check.outputs.exists != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
