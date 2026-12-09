@@ -50,6 +50,7 @@ pub struct Factories {
     pub dw: IDWriteFactory,
     pub wic: IWICImagingFactory,
     round: ID2D1StrokeStyle,
+    sized_formats: RefCell<Vec<((u32, bool), IDWriteTextFormat)>>,
 }
 
 thread_local! {
@@ -68,7 +69,7 @@ pub fn factories() -> std::rc::Rc<Factories> {
                 lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0,
             };
             let round = d2d.CreateStrokeStyle(&props, None).expect("stroke");
-            std::rc::Rc::new(Factories { d2d, dw, wic, round })
+            std::rc::Rc::new(Factories { d2d, dw, wic, round, sized_formats: RefCell::new(Vec::new()) })
         };
         *f.borrow_mut() = Some(made.clone());
         made
@@ -171,10 +172,7 @@ impl Canvas {
     /// Bold centred text with an explicit pixel size (tray digits).
     pub fn text_sized(&self, s: &str, r: R, size: f32, c: u32) {
         unsafe {
-            let Ok(tf) = self.f.dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")) else { return };
-            let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let Some(tf) = self.f.cached_text_format(size, true) else { return };
             let w: Vec<u16> = s.encode_utf16().collect();
             self.rt.DrawText(&w, &tf, &r.d2d(), self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_NATURAL);
         }
@@ -183,7 +181,7 @@ impl Canvas {
     /// Left-aligned, vertically centred text in the taskbar font (Segoe UI, `size` px).
     pub fn text_left(&self, s: &str, r: R, size: f32, c: u32) {
         unsafe {
-            let Some(tf) = taskbar_format(&self.f.dw, size) else { return };
+            let Some(tf) = self.f.cached_text_format(size, false) else { return };
             let w: Vec<u16> = s.encode_utf16().collect();
             self.rt.DrawText(&w, &tf, &r.d2d(), self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_NATURAL);
         }
@@ -339,6 +337,26 @@ pub fn measure_with(dw: &IDWriteFactory, tf: &IDWriteTextFormat, s: &str) -> f32
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = layout.GetMetrics(&mut m);
         m.widthIncludingTrailingWhitespace
+    }
+}
+
+impl Factories {
+    fn cached_text_format(&self, size: f32, bold_centered: bool) -> Option<IDWriteTextFormat> {
+        let key = (size.to_bits(), bold_centered);
+        if let Some((_, tf)) = self.sized_formats.borrow().iter().find(|(k, _)| *k == key) {
+            return Some(tf.clone());
+        }
+        let tf = unsafe {
+            let weight = if bold_centered { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let align = if bold_centered { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING };
+            let tf = self.dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).ok()?;
+            let _ = tf.SetTextAlignment(align);
+            let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            tf
+        };
+        self.sized_formats.borrow_mut().push((key, tf.clone()));
+        Some(tf)
     }
 }
 

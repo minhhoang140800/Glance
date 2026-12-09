@@ -69,6 +69,10 @@ pub struct Shared {
     pub quit: AtomicBool,
 }
 
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Shared {
     pub fn new() -> Arc<Shared> {
         let mut snap = Snapshot::default();
@@ -82,7 +86,7 @@ impl Shared {
             quit: AtomicBool::new(false),
         })
     }
-    pub fn snapshot(&self) -> Snapshot { self.snap.lock().unwrap().clone() }
+    pub fn snapshot(&self) -> Snapshot { lock_unpoison(&self.snap).clone() }
     pub fn set_visible(&self, visible: bool, mask: u32) {
         self.demand.metric_mask.store(mask, Ordering::Relaxed);
         let was = self.demand.metrics_visible.swap(visible, Ordering::Relaxed);
@@ -94,12 +98,24 @@ impl Shared {
         Self::kick(&self.wake_metrics);
         Self::kick(&self.wake_battery);
     }
-    fn kick(w: &(Mutex<bool>, Condvar)) { *w.0.lock().unwrap() = true; w.1.notify_all(); }
+    fn kick(w: &(Mutex<bool>, Condvar)) { *lock_unpoison(&w.0) = true; w.1.notify_all(); }
     /// Sleeps up to `d`, returns early when kicked.
     fn wait(w: &(Mutex<bool>, Condvar), d: Duration) {
-        let g = w.0.lock().unwrap();
-        let (mut g, _) = w.1.wait_timeout_while(g, d, |k| !*k).unwrap();
+        let g = lock_unpoison(&w.0);
+        let (mut g, _) = w.1.wait_timeout_while(g, d, |k| !*k).unwrap_or_else(|e| e.into_inner());
         *g = false;
+    }
+    /// Sleeps up to `d`, returning early only if `quit` becomes true (used to coalesce bursts).
+    fn wait_quit(w: &(Mutex<bool>, Condvar), quit: &AtomicBool, d: Duration) {
+        let deadline = Instant::now() + d;
+        let mut g = lock_unpoison(&w.0);
+        while !quit.load(Ordering::Relaxed) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+            if rem.is_zero() { break; }
+            let (ng, _) = w.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            *g = false;
+        }
     }
 }
 
@@ -128,7 +144,7 @@ fn metrics_loop(shared: Arc<Shared>, notify: impl Fn()) {
     crate::log(&format!("gpu: {} -> {first_gpu:?}", sensors.gpu_info()));
     let mut gpu_logged = first_gpu.is_some();
     {
-        let mut s = shared.snap.lock().unwrap();
+        let mut s = lock_unpoison(&shared.snap);
         s.cpu_temp_src = Some(sensors.cpu_temp_source());
         s.gpu_temp_src = Some(sensors.gpu_temp_source());
     }
@@ -146,7 +162,7 @@ fn metrics_loop(shared: Arc<Shared>, notify: impl Fn()) {
             Some((if mask & 4 != 0 { sensors.cpu_temp() } else { None }, if mask & 8 != 0 { sensors.gpu_temp() } else { None }))
         } else { None };
         let changed = {
-            let mut s = shared.snap.lock().unwrap();
+            let mut s = lock_unpoison(&shared.snap);
             let before = (round1(s.cpu), s.ram.map(|m| m.used_bytes / 100_000_000), round1(s.cpu_temp), round1(s.gpu_temp));
             if mask & 1 != 0 { s.cpu = cpu.or(s.cpu); }
             if let Some(r) = ram { s.ram = r.or(s.ram); }
@@ -175,18 +191,23 @@ fn battery_loop(shared: Arc<Shared>, notify: impl Fn()) {
         let polled = glance_battery::poll();
         crate::log(&format!("battery poll: {} devices, mem {:.1} -> {:.1} MB", polled.len(), before, crate::private_mb()));
         let now = now_unix();
-        {
-            let mut s = shared.snap.lock().unwrap();
-            s.devices = merge(&s.devices, &polled, now);
+        let to_cache = {
+            let mut s = lock_unpoison(&shared.snap);
+            let merged = merge(&s.devices, &polled, now);
+            let changed = merged != s.devices;
+            s.devices = merged;
             s.battery_ready = true;
             s.fresh_poll = true;
-            save_device_cache(&s.devices);
+            if changed { Some(s.devices.clone()) } else { None }
+        };
+        if let Some(devices) = to_cache {
+            save_device_cache(&devices);
         }
         notify();
         Shared::wait(&shared.wake_battery, Duration::from_secs(60));
         if !shared.quit.load(Ordering::Relaxed) {
-            // Coalesce bursts of device-change messages.
-            std::thread::sleep(Duration::from_millis(1500));
+            // Coalesce bursts of device-change messages without blocking app shutdown.
+            Shared::wait_quit(&shared.wake_battery, &shared.quit, Duration::from_millis(1500));
         }
     }
     glance_battery::shutdown();

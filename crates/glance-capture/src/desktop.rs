@@ -1,4 +1,4 @@
-use std::{ffi::c_void, mem::size_of, slice};
+use std::{collections::HashMap, ffi::c_void, mem::size_of, slice};
 use windows::{
     Win32::{
         Foundation::{HMODULE, LPARAM, RECT},
@@ -44,12 +44,13 @@ pub fn freeze() -> std::result::Result<Vec<Desktop>, String> {
     }
 
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    let mut devices: HashMap<u32, (ID3D11Device, ID3D11DeviceContext)> = HashMap::new();
     monitors
         .into_iter()
         .map(|(monitor, bounds)| {
             let duplicated = factory
                 .as_ref()
-                .and_then(|factory| duplicate(factory, monitor, bounds));
+                .and_then(|factory| duplicate(factory, &mut devices, monitor, bounds));
             let pixels = match duplicated {
                 Some(pixels) => pixels,
                 None => unsafe { bitblt(bounds).or_else(|_| bitblt_monitor(monitor, bounds)) }
@@ -75,7 +76,12 @@ unsafe extern "system" fn collect(
     true.into()
 }
 
-fn duplicate(factory: &IDXGIFactory1, monitor: HMONITOR, bounds: Rect) -> Option<Vec<u8>> {
+fn duplicate(
+    factory: &IDXGIFactory1,
+    devices: &mut HashMap<u32, (ID3D11Device, ID3D11DeviceContext)>,
+    monitor: HMONITOR,
+    bounds: Rect,
+) -> Option<Vec<u8>> {
     unsafe {
         for i in 0.. {
             let adapter = factory.EnumAdapters1(i).ok()?;
@@ -91,7 +97,24 @@ fn duplicate(factory: &IDXGIFactory1, monitor: HMONITOR, bounds: Rect) -> Option
                 if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
                     return None;
                 }
-                return duplicate_output(&adapter, &output, bounds).ok();
+                if !devices.contains_key(&i) {
+                    let (mut device, mut context) = (None, None);
+                    D3D11CreateDevice(
+                        &adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )
+                    .ok()?;
+                    devices.insert(i, (device?, context?));
+                }
+                let (device, context) = devices.get(&i)?;
+                return duplicate_output(device, context, &output, bounds).ok();
             }
         }
         None
@@ -99,25 +122,12 @@ fn duplicate(factory: &IDXGIFactory1, monitor: HMONITOR, bounds: Rect) -> Option
 }
 
 unsafe fn duplicate_output(
-    adapter: &IDXGIAdapter1,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
     output: &IDXGIOutput,
     bounds: Rect,
 ) -> Result<Vec<u8>> {
-    let (mut device, mut context) = (None, None);
-    D3D11CreateDevice(
-        adapter,
-        D3D_DRIVER_TYPE_UNKNOWN,
-        HMODULE::default(),
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&mut device),
-        None,
-        Some(&mut context),
-    )?;
-    let device = device.ok_or_else(Error::empty)?;
-    let context = context.ok_or_else(Error::empty)?;
-    let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+    let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(device)?;
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut frame = None;
     duplication.AcquireNextFrame(100, &mut info, &mut frame)?;
@@ -127,8 +137,8 @@ unsafe fn duplicate_output(
             return Err(Error::empty());
         }
         read_texture(
-            &device,
-            &context,
+            device,
+            context,
             &frame.ok_or_else(Error::empty)?.cast()?,
             bounds,
         )

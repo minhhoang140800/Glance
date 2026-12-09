@@ -28,15 +28,44 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Appends a line to %APPDATA%\Glance\glance.log (kept under 512 KB).
 pub fn log(line: &str) {
+    use std::fs::{File, OpenOptions};
     use std::io::Write;
-    let dir = config::Config::dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("glance.log");
-    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
-        let _ = std::fs::rename(&path, dir.join("glance.old.log"));
+    use std::sync::{Mutex, OnceLock};
+
+    struct LogFile {
+        file: Option<File>,
+        size: u64,
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{} {line}", state::now_unix());
+
+    static LOG: OnceLock<Mutex<LogFile>> = OnceLock::new();
+    let lock = LOG.get_or_init(|| Mutex::new(LogFile { file: None, size: 0 }));
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let dir = config::Config::dir();
+    let path = dir.join("glance.log");
+    if state.file.is_some() && state.size > 512 * 1024 {
+        state.file = None;
+        let _ = std::fs::rename(&path, dir.join("glance.old.log"));
+        state.size = 0;
+    }
+    if state.file.is_none() {
+        let _ = std::fs::create_dir_all(&dir);
+        let existing = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if existing > 512 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("glance.old.log"));
+            state.size = 0;
+        } else {
+            state.size = existing;
+        }
+        state.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    }
+    if let Some(f) = state.file.as_mut() {
+        let msg = format!("{} {line}\n", state::now_unix());
+        if f.write_all(msg.as_bytes()).is_ok() {
+            state.size += msg.len() as u64;
+        } else {
+            state.file = None;
+        }
     }
 }
 
