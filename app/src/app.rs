@@ -674,18 +674,18 @@ impl App {
     }
 
     fn show_toast(&mut self, t: Toast) {
-        let m = win::monitor_at(win::cursor().0, win::cursor().1);
-        let primary = win::monitor_info(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(GetDesktopWindow(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) });
-        let m = if self.cfg.bar_visible { win::monitor_of(self.bar.hwnd) } else { let _ = m; primary };
+        // Place notifications at Windows' default toast position: bottom-right of the primary monitor work area.
+        let m = win::monitor_info(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(GetDesktopWindow(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) });
         let s = m.dpi / 96.0;
         let (w, h) = ((views::TOAST_W * s) as i32, (views::TOAST_H * s) as i32);
-        let margin = (14.0 * s) as i32;
+        let margin = (16.0 * s) as i32;
+        let x = m.work.right - w - margin;
         let mut y = m.work.bottom - h - margin;
         if self.cfg.bar_visible && win::is_visible(self.bar.hwnd) {
             let br = win::window_rect(self.bar.hwnd);
-            if br.bottom > y && br.top < y + h && br.right > m.work.right - w - margin { y = br.top - h - margin / 2; }
+            if br.bottom > y && br.top < y + h && br.right > x && br.left < x + w { y = br.top - h - margin / 2; }
         }
-        win::place(self.toast.hwnd, m.work.right - w - margin, y, w, h, true, false);
+        win::place(self.toast.hwnd, x, y, w, h, true, false);
         self.toast.resize_canvas();
         self.toast_data = Some(t);
         unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); }
