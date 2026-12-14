@@ -61,7 +61,7 @@ pub struct App {
     pub strip: crate::taskstrip::Strip,
     pub view: View,
     toast_data: Option<Toast>,
-    pending_toasts: Vec<Toast>,
+    pending_toasts: Vec<(Toast, Instant)>,
     tip_text: String,
     tip_owner: (HWND, Id),
     muted: bool,
@@ -661,15 +661,27 @@ impl App {
         if self.toast_data.is_some() || self.pending_toasts.is_empty() { return; }
         let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
         if win::fullscreen_app_active(&ours).is_some() { return; }
-        let t = self.pending_toasts.remove(0);
-        self.show_toast(t);
+        while !self.pending_toasts.is_empty() {
+            let (t, queued_at) = self.pending_toasts.remove(0);
+            if !matches!(t.kind, ToastKind::LowBattery { .. }) && queued_at.elapsed() > Duration::from_secs(10) {
+                continue;
+            }
+            self.show_toast(t);
+            break;
+        }
     }
 
     // ------------------------------------------------------------ toast & tooltip
 
     pub fn push_toast(&mut self, t: Toast) {
         let ours = [self.panel.hwnd, self.bar.hwnd, self.toast.hwnd, self.tip.hwnd, self.main, self.strip.hwnd];
-        if self.toast_data.is_some() || win::fullscreen_app_active(&ours).is_some() { self.pending_toasts.push(t); return; }
+        if self.toast_data.is_some() || win::fullscreen_app_active(&ours).is_some() {
+            if matches!(t.kind, ToastKind::Info) {
+                self.pending_toasts.retain(|(p, _)| !matches!(p.kind, ToastKind::Info));
+            }
+            self.pending_toasts.push((t, Instant::now()));
+            return;
+        }
         self.show_toast(t);
     }
 
@@ -687,10 +699,12 @@ impl App {
         }
         win::place(self.toast.hwnd, x, y, w, h, true, false);
         self.toast.resize_canvas();
+        let timeout_ms = if matches!(t.kind, ToastKind::LowBattery { .. }) { 10_000 } else { 2_000 };
         self.toast_data = Some(t);
         unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); }
         win::invalidate(self.toast.hwnd);
-        win::set_timer(self.main, T_TOAST, 8000);
+        win::kill_timer(self.main, T_TOAST);
+        win::set_timer(self.main, T_TOAST, timeout_ms);
     }
 
     fn close_toast(&mut self) {
