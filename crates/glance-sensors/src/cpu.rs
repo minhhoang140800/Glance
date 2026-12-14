@@ -29,13 +29,12 @@ impl Load {
     }
 
     pub(crate) fn read(&mut self) -> Option<f32> {
-        // Keep the fallback baseline current even when PDH succeeds.
+        // Use GetSystemTimes as primary source to match Task Manager (avoids Turbo Boost >100% scaling).
         let current = SystemTimes::read();
         let previous = std::mem::replace(&mut self.previous, current);
-        self.pdh
-            .as_mut()
-            .and_then(ProcessorUtility::read)
-            .or_else(|| current?.load_since(previous?))
+        current
+            .and_then(|cur| previous.and_then(|prev| cur.load_since(prev)))
+            .or_else(|| self.pdh.as_mut().and_then(ProcessorUtility::read))
     }
 }
 

@@ -1070,6 +1070,13 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_MOUSEACTIVATE if hwnd == self.bar.hwnd || hwnd == self.toast.hwnd || hwnd == self.tip.hwnd => Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_WINDOWPOSCHANGING if hwnd == self.bar.hwnd && self.cfg.bar_visible && !self.fullscreen_hidden => {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                if (pos.flags & SWP_NOZORDER).0 == 0 && pos.hwndInsertAfter != HWND_TOPMOST {
+                    pos.hwndInsertAfter = HWND_TOPMOST;
+                }
+                Some(LRESULT(0))
+            }
             WM_NCHITTEST if hwnd == self.tip.hwnd => Some(LRESULT(HTTRANSPARENT as isize)),
             WM_MOUSEMOVE => { self.mouse_move(hwnd, lp); Some(LRESULT(0)) }
             WM_MOUSELEAVE => {

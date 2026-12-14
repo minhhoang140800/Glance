@@ -129,47 +129,63 @@ pub fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 }
 
 
-/// A window covers its whole monitor and is in front (game, video, presentation).
-/// Monitors covered by a full-screen app, judged per monitor by the window on top of it (not by
-/// focus, so a game on one screen keeps its state while the user clicks on another).
+/// A window covers its whole monitor and is currently in the foreground (game, video, presentation).
+/// Background windows, desktop hosts (wallpaper64, WorkerW, Progman) and Windows flyouts are ignored.
 pub fn fullscreen_monitors(ours: &[HWND]) -> Vec<HMONITOR> {
-    struct Scan<'a> { ours: &'a [HWND], decided: Vec<HMONITOR>, full: Vec<HMONITOR> }
-    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let scan = &mut *(lp.0 as *mut Scan);
-        if scan.ours.contains(&h) || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return TRUE; }
-        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        // Click-through overlays (game bars, FPS counters) and tool windows never decide.
-        if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 { return TRUE; }
-        let mut cloaked = 0u32;
-        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
-        if cloaked != 0 { return TRUE; }
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(h, &mut cls);
-        let cls = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-        if matches!(cls.as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return TRUE; }
-        let r = window_rect(h);
-        if r.right - r.left < 200 || r.bottom - r.top < 200 { return TRUE; }
-        let m = monitor_of(h);
-        if scan.decided.contains(&m.handle) { return TRUE; }
-        scan.decided.push(m.handle);
-        let style = GetWindowLongW(h, GWL_STYLE) as u32;
-        let covers = r.left <= m.rect.left && r.top <= m.rect.top && r.right >= m.rect.right && r.bottom >= m.rect.bottom;
-        if covers && style & WS_CAPTION.0 != WS_CAPTION.0 { scan.full.push(m.handle); }
-        TRUE
-    }
-    let mut scan = Scan { ours, decided: Vec::new(), full: Vec::new() };
+    let mut full = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut scan as *mut Scan as isize));
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() && !ours.contains(&fg) && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
+            let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0 {
+                let mut cloaked = 0u32;
+                let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                    fg,
+                    windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    4,
+                );
+                if cloaked == 0 {
+                    let cls = class_of(fg);
+                    let ignored = matches!(
+                        cls.as_str(),
+                        "WorkerW"
+                            | "Progman"
+                            | "Shell_TrayWnd"
+                            | "Shell_SecondaryTrayWnd"
+                            | "Windows.UI.Core.CoreWindow"
+                            | "XamlExplorerHostWindow"
+                            | "NotifyIconOverflowWindow"
+                            | "TopLevelWindowForOverflowXamlIsland"
+                            | "ControlCenterWindow"
+                    ) || cls.to_ascii_lowercase().contains("wallpaper");
+                    if !ignored {
+                        let r = window_rect(fg);
+                        if r.right - r.left >= 200 && r.bottom - r.top >= 200 {
+                            let m = monitor_of(fg);
+                            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+                            let covers = r.left <= m.rect.left
+                                && r.top <= m.rect.top
+                                && r.right >= m.rect.right
+                                && r.bottom >= m.rect.bottom;
+                            if covers && style & WS_CAPTION.0 != WS_CAPTION.0 {
+                                full.push(m.handle);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Exclusive full screen (D3D) or presentation mode: the foreground window's monitor.
         use windows::Win32::UI::Shell::*;
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
                 let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
-                if !scan.full.contains(&m) { scan.full.push(m); }
+                if !full.contains(&m) { full.push(m); }
             }
         }
     }
-    scan.full
+    full
 }
 
 pub fn fullscreen_app_active(ours: &[HWND]) -> Option<HMONITOR> { fullscreen_monitors(ours).into_iter().next() }
