@@ -20,9 +20,9 @@ gcc breaks when its own install path has spaces, so WinLibs is reached through t
 | `crates/glance-battery` | battery | BatteryHub C++ drivers compiled by `build.rs` + C shim + Rust API |
 | `crates/glance-sensors` | sensors | CPU load, memory, CPU temp (PawnIO), GPU temp (D3DKMT / NVML) |
 | `crates/glance-capture` | capture | freeze screens, select region, annotate, redact, copy / save PNG |
-| `crates/glance-update` | update | GitHub Releases check, download, silent install |
+| `crates/glance-update` | update | GitHub Releases check, download, silent install; light update (glance.exe.lzms + Glance-Update.json) when base.id matches |
 | `installer/` | update | Inno Setup script (one setup .exe, admin, scheduled task at logon) |
-| `.github/workflows/` | update | build on tag `v*`, attach setup + .sha256 to the release |
+| `.github/workflows/` | update | build on tag `v*`, attach setup, .sha256, glance.exe.lzms and Glance-Update.json to the release |
 | `assets/` | logo | logo SVG, multi-size .ico, tray base icons |
 
 Each crate's public API is the CONTRACT block in its `src/lib.rs`. Keep it stable; add, do not rename.

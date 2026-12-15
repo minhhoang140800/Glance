@@ -1,4 +1,5 @@
 use super::*;
+use super::light::{compress, decompress, parse_manifest, verify};
 use serde_json::json;
 
 const BASE_URL: &str = "https://github.com/minhhoang140800/Glance/releases/download/v1.2.3/";
@@ -49,6 +50,7 @@ fn parses_release_metadata_and_ignores_ineligible_releases() {
     let release = parse_sample(&sample, "1.1.0").unwrap().unwrap();
     assert_eq!(release.version, "1.2.3");
     assert_eq!(release.notes, "Release notes");
+    assert_eq!(release.light_url, None);
     assert!(release.page_url.ends_with("/releases/tag/v1.2.3"));
     assert_eq!(parse_sample(&sample, "v1.2.3").unwrap(), None);
     assert_eq!(parse_sample(&sample, "1.2.4").unwrap(), None);
@@ -104,4 +106,92 @@ fn verifies_streamed_sha256_and_rejects_a_mismatch() {
         verify_checksum(hash, expected).unwrap_err(),
         "Installer SHA-256 mismatch"
     );
+}
+
+#[test]
+fn selects_light_manifest_from_the_release_repository() {
+    let mut sample = sample_release();
+    let url = format!("{BASE_URL}Glance-Update.json");
+    sample["assets"].as_array_mut().unwrap().push(json!({
+        "name": "Glance-Update.json", "browser_download_url": url
+    }));
+    assert_eq!(parse_sample(&sample, "0.0.0").unwrap().unwrap().light_url, Some(url));
+    sample["assets"][4]["browser_download_url"] = json!("https://example.org/Glance-Update.json");
+    assert_eq!(parse_sample(&sample, "0.0.0").unwrap().unwrap().light_url, None);
+}
+
+fn sample_manifest() -> serde_json::Value {
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    json!({
+        "version": "1.2.3",
+        "base": "a".repeat(64),
+        "pack": "glance.exe.lzms",
+        "pack_sha256": digest,
+        "exe_sha256": digest,
+        "exe_size": 3,
+    })
+}
+
+#[test]
+fn validates_light_manifest_and_checksums() {
+    let mut sample = sample_manifest();
+    let parse = |value: &serde_json::Value| parse_manifest(value.to_string().as_bytes(), "1.2.3");
+    let manifest = parse(&sample).unwrap();
+    assert_eq!(manifest.pack, "glance.exe.lzms");
+    assert_eq!(manifest.exe_size, 3);
+    verify(b"abc", &manifest.pack_sha256, "Light update pack").unwrap();
+    assert!(verify(b"abd", &manifest.pack_sha256, "Light update pack").is_err());
+    assert!(verify(b"abd", &manifest.exe_sha256, "Light update executable").is_err());
+    assert!(parse_manifest(sample.to_string().as_bytes(), "1.2.4").is_err());
+
+    for name in ["", ".", "..", "../glance.exe", r"dir\file", "x?y", "x%2fy", "c:x"] {
+        sample["pack"] = json!(name);
+        assert!(parse(&sample).unwrap_err().contains("pack name"), "{name:?}");
+    }
+    sample = sample_manifest();
+    sample["pack_sha256"] = json!("invalid");
+    assert!(parse(&sample).is_err());
+    sample = sample_manifest();
+    sample["exe_size"] = json!(64 * 1024 * 1024 + 1);
+    assert!(parse(&sample).is_err());
+}
+
+#[test]
+fn base_id_is_sorted_and_ignores_download_caches() {
+    let dir = std::env::temp_dir().join(format!("glance-base-id-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(dir);
+    let redist = dir.0.join("redist");
+    let iss = dir.0.join("setup-source.iss");
+    fs::create_dir_all(redist.join("PawnIO")).unwrap();
+    fs::write(redist.join("PawnIO/Z.BIN"), b"driver").unwrap();
+    fs::create_dir_all(redist.join("OCR")).unwrap();
+    fs::write(redist.join("OCR/A.DLL"), b"ocr").unwrap();
+    fs::write(&iss, b"setup").unwrap();
+    let id = base_id(&redist, &iss).unwrap();
+    assert_eq!(id, "0af9561add6005978f6b4f31490ce3e6d6c4e2576d756253c7c21475d2b29626");
+
+    fs::create_dir_all(redist.join(".download")).unwrap();
+    fs::create_dir_all(redist.join("OCR/.download")).unwrap();
+    fs::write(redist.join(".download/cached.zip"), b"cached").unwrap();
+    fs::write(redist.join("OCR/.download/cached.zip"), b"cached").unwrap();
+    assert_eq!(base_id(&redist, &iss).unwrap(), id);
+    fs::write(redist.join("OCR/A.DLL"), b"new OCR").unwrap();
+    assert_ne!(base_id(&redist, &iss).unwrap(), id);
+}
+
+#[test]
+fn lzms_round_trip_requires_the_expected_size() {
+    let exe = b"sample executable bytes\0".repeat(8192);
+    let pack = compress(&exe).unwrap();
+    assert!(pack.len() < exe.len());
+    assert_eq!(decompress(&pack, exe.len()).unwrap(), exe);
+    assert!(decompress(&pack, exe.len() - 1).is_err());
+    assert!(decompress(&pack, exe.len() + 1).is_err());
 }

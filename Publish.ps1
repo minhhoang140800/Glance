@@ -81,7 +81,27 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed.' }
 
 $distDir = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-& $iscc "/DAppVersion=$Version" (Join-Path $root 'installer\glance.iss')
+$exePath = Join-Path $root 'target\release\glance.exe'
+$basePath = Join-Path $root 'target\base.id'
+$packPath = Join-Path $distDir 'glance.exe.lzms'
+$manifestPath = Join-Path $distDir 'Glance-Update.json'
+$baseRun = Start-Process -FilePath $exePath -ArgumentList '--base-id', 'installer\redist', 'installer\glance.iss', 'target\base.id' -WorkingDirectory $root -Wait -PassThru
+if ($baseRun.ExitCode -ne 0) { throw 'glance.exe --base-id failed. See the Glance log.' }
+$baseId = [IO.File]::ReadAllText($basePath).Trim()
+if ($baseId -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid base id.' }
+$packRun = Start-Process -FilePath $exePath -ArgumentList '--pack', 'target\release\glance.exe', 'dist\glance.exe.lzms' -WorkingDirectory $root -Wait -PassThru
+if ($packRun.ExitCode -ne 0) { throw 'glance.exe --pack failed. See the Glance log.' }
+$manifest = [ordered]@{
+    version = $Version
+    base = $baseId
+    pack = 'glance.exe.lzms'
+    pack_sha256 = (Get-FileHash -LiteralPath $packPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    exe_sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    exe_size = (Get-Item -LiteralPath $exePath).Length
+}
+[IO.File]::WriteAllText($manifestPath, (($manifest | ConvertTo-Json -Compress) + "`n"), $utf8)
+
+& $iscc "/DAppVersion=$Version" "/DBaseId=$baseId" (Join-Path $root 'installer\glance.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed.' }
 
 $setupPath = Join-Path $distDir 'Glance-Setup.exe'
@@ -122,9 +142,9 @@ $ErrorActionPreference = 'Continue'
 & $gh release view $tag --repo $repo 2>&1 | Out-Null
 $relExists = ($LASTEXITCODE -eq 0)
 if ($relExists) {
-    & $gh release upload $tag $setupPath $shaPath --repo $repo --clobber
+    & $gh release upload $tag $setupPath $shaPath $packPath $manifestPath --repo $repo --clobber
 } else {
-    & $gh release create $tag $setupPath $shaPath --repo $repo --target main --generate-notes
+    & $gh release create $tag $setupPath $shaPath $packPath $manifestPath --repo $repo --target main --generate-notes
 }
 $ghExit = $LASTEXITCODE
 $ErrorActionPreference = $prevEap

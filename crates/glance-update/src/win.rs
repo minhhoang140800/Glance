@@ -192,7 +192,7 @@ impl Sha256 {
     }
 
     pub(super) fn update(&mut self, data: &[u8]) -> Result<(), String> {
-        crypto_status("Hash installer data", unsafe {
+        crypto_status("Hash data", unsafe {
             BCryptHashData(self.0, data, 0)
         })
     }

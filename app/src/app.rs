@@ -956,6 +956,43 @@ impl App {
                     post();
                 }
             };
+            if crate::elevate::is_elevated() && rel.light_url.is_some() {
+                let light = std::env::current_exe().map_err(|err| format!("Find executable: {err}"))
+                    .and_then(|exe| {
+                        let outcome = glance_update::try_light_update(&rel, &exe, &mut progress)?;
+                        Ok((exe, outcome))
+                    });
+                match light {
+                    Ok((_, glance_update::LightOutcome::Updated { registry_error })) => {
+                        if let Some(err) = registry_error {
+                            crate::log(&format!("update: {err}"));
+                        }
+                        crate::log(&format!("update: light update to {}", rel.version));
+                        // Like the installer path: a detached task waits for this process to end, then starts
+                        // the new exe through the Glance task (IgnoreNew would drop a start while we still run).
+                        let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+                            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+                        let args = format!(
+                            "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Wait-Process -Id {} -Timeout 20 -ErrorAction SilentlyContinue; schtasks.exe /Run /TN Glance\"",
+                            std::process::id()
+                        );
+                        match crate::elevate::run_detached(&ps, &args) {
+                            Ok(_) => {
+                                *st.lock().unwrap() = UpdateState::Installing;
+                                post();
+                                return;
+                            }
+                            Err(err) => {
+                                crate::log(&format!("update: light update restart failed ({err}), using installer"));
+                            }
+                        }
+                    }
+                    Ok((_, glance_update::LightOutcome::Ineligible(reason))) => {
+                        crate::log(&format!("update: light update skipped ({reason})"));
+                    }
+                    Err(err) => crate::log(&format!("update: light update failed ({err})")),
+                }
+            }
             // Installing makes the UI thread quit, so it is set only once the installer is running on its
             // own: setting it earlier ended the process while the installer task was still being created.
             let r = glance_update::download(&rel, &mut progress).and_then(|path| {

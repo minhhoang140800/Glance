@@ -82,6 +82,15 @@ pub fn private_mb() -> f64 {
 /// unfinished downloads) left there, a minute after start so a setup that is still closing is free.
 fn remove_old_installers() {
     let _ = std::thread::Builder::new().name("cleanup".into()).spawn(|| {
+        if let Ok(exe) = std::env::current_exe() {
+            for name in ["glance.exe.old", "glance.exe.new"] {
+                match std::fs::remove_file(exe.with_file_name(name)) {
+                    Ok(()) => log(&format!("cleanup: removed {name}")),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => log(&format!("cleanup: {name} kept ({err})")),
+                }
+            }
+        }
         std::thread::sleep(std::time::Duration::from_secs(60));
         let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
         for e in entries.flatten() {
@@ -97,6 +106,24 @@ fn remove_old_installers() {
 }
 
 fn main() {
+    let cli: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(mode @ ("--base-id" | "--pack")) = cli.first().and_then(|arg| arg.to_str()) {
+        use std::path::Path;
+        let result = match (mode, cli.as_slice()) {
+            ("--base-id", [_, redist, iss, output]) => {
+                glance_update::base_id(Path::new(redist), Path::new(iss)).and_then(|id| {
+                    std::fs::write(output, format!("{id}\n")).map_err(|err| format!("Write base id: {err}"))
+                })
+            }
+            ("--pack", [_, input, output]) => glance_update::pack_exe(Path::new(input), Path::new(output)),
+            _ => Err("Invalid packaging arguments".into()),
+        };
+        if let Err(err) = result {
+            log(&format!("{mode}: {err}"));
+            std::process::exit(1);
+        }
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
     // glance.exe --preview <folder>: sample panel and bar as PNG files.

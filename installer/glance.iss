@@ -60,6 +60,7 @@ Name: "sensordriver"; Description: "Install the PawnIO sensor driver (CPU temper
 [InstallDelete]
 ; OCR files of the previous version (DLL names change between Tesseract builds).
 Type: filesandordirs; Name: "{app}\ocr"
+Type: files; Name: "{app}\glance.exe.old"
 
 [Files]
 Source: "..\target\release\glance.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: RegisterTasks
@@ -94,6 +95,11 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM glance.exe"; Flags: runhidde
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN Glance /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceTask"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Glance Update"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceUpdate"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Glance Autostart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteGlanceAutostart"
+
+[UninstallDelete]
+Type: files; Name: "{app}\base.id"
+Type: files; Name: "{app}\glance.exe.old"
+Type: files; Name: "{app}\glance.exe.new"
 
 [Code]
 const
@@ -292,6 +298,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
     StopGlance;
+#ifdef BaseId
+  if CurStep = ssPostInstall then
+    if not SaveStringToFile(ExpandConstant('{app}\base.id'), '{#BaseId}' + #13#10, False) then
+      RaiseException('Could not write base.id.');
+#endif
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -23,7 +23,7 @@ case "${1-}" in
         exit
         ;;
     --package-only)
-        # Package an existing target/release/glance.exe, including a smoke-test stub.
+        # Package an existing target/release/glance.exe.
         ;;
     '')
         CARGO_TARGET_DIR=target cargo build --locked --release -p glance
@@ -44,7 +44,21 @@ if ! command -v "$iscc" >/dev/null; then
     exit 1
 fi
 mkdir -p dist
-MSYS2_ARG_CONV_EXCL=/D "$iscc" "/DAppVersion=$version" 'installer\glance.iss'
+exe=target/release/glance.exe
+pack=dist/glance.exe.lzms
+"$exe" --base-id installer/redist installer/glance.iss target/base.id
+base_id=$(<target/base.id)
+if [[ ! $base_id =~ ^[0-9a-f]{64}$ ]]; then
+    echo 'Invalid base id.' >&2
+    exit 1
+fi
+"$exe" --pack "$exe" "$pack"
+pack_sha=$(sha256sum "$pack")
+exe_sha=$(sha256sum "$exe")
+exe_size=$(wc -c < "$exe")
+printf '{"version":"%s","base":"%s","pack":"glance.exe.lzms","pack_sha256":"%s","exe_sha256":"%s","exe_size":%s}\n' \
+    "$version" "$base_id" "${pack_sha%% *}" "${exe_sha%% *}" "$exe_size" > dist/Glance-Update.json
+MSYS2_ARG_CONV_EXCL=/D "$iscc" "/DAppVersion=$version" "/DBaseId=$base_id" 'installer\glance.iss'
 (
     cd dist
     name="Glance-Setup.exe"

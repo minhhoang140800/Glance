@@ -7,7 +7,7 @@ A small Windows tray app: machine metrics, wireless device batteries, quick acti
 - **Device batteries**: mice, keyboards, headsets and controllers through the BatteryHub drivers. Low-battery notice per device, the chosen device's percentage in the tray. Click a device name in Settings › Devices to rename it.
 - **Actions**: open an app or folder, mute, play/pause, next track, capture, scan QR (drag over a QR code, its content is copied), and snippets (click to copy a text or an image).
 - **Capture region** (`Print Screen`): select, resize, pen, line, arrow, rectangle, text, redact (solid black, burned into the pixels), undo. `Ctrl+C` copy, `Ctrl+S` save PNG, `Esc` close (also before anything is selected). When the region holds a QR code, a QR button appears left of Copy (`Q`) and copies its content. Copy text (`O`, between Save and Close) reads Vietnamese and English text in the region with Tesseract OCR (bundled, runs only while reading).
-- **Updates**: Settings › About & updates › Check for updates / Update now (GitHub Releases).
+- **Updates**: Settings › About & updates › Check for updates / Update now (GitHub Releases). When the OCR files, the sensor driver and the setup script are unchanged since the installed version (`base.id`), only the compressed `glance.exe.lzms` (about 1.3 MB) is downloaded; otherwise the full setup.
 
 ## Install
 

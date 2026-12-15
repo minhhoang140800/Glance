@@ -152,3 +152,5 @@ jobs:
           files: |
             dist/Glance-Setup.exe
             dist/Glance-Setup.exe.sha256
+            dist/glance.exe.lzms
+            dist/Glance-Update.json

@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod light;
 mod win;
+pub use light::{LightOutcome, base_id, pack_exe, try_light_update};
 use win::{Response, Sha256, TIMEOUT_MS};
 
 pub const REPO: &str = "minhhoang140800/Glance";
@@ -19,6 +21,7 @@ pub struct Release {
     pub version: String,
     pub installer_url: String,
     pub sha256_url: Option<String>,
+    pub light_url: Option<String>,
     pub notes: String,
     pub page_url: String,
 }
@@ -198,6 +201,7 @@ fn parse_latest(json: &[u8], current: Version) -> Result<Option<Release>, String
     let installer_url = find_asset(&name)
         .ok_or_else(|| format!("GitHub release {} has no {name} asset", release.tag_name))?;
     let sha256_url = find_asset(&format!("{name}.sha256"));
+    let light_url = find_asset("Glance-Update.json").filter(|url| asset_path(url).is_ok());
     asset_path(&installer_url)?;
     if let Some(url) = &sha256_url {
         asset_path(url)?;
@@ -206,6 +210,7 @@ fn parse_latest(json: &[u8], current: Version) -> Result<Option<Release>, String
         version: release.tag_name.trim_start_matches('v').to_owned(),
         installer_url,
         sha256_url,
+        light_url,
         notes: release.body.unwrap_or_default(),
         page_url: release.html_url,
     }))
@@ -228,11 +233,15 @@ fn parse_checksum(contents: &[u8], installer: &str) -> Result<[u8; 32], String> 
     let text = text.trim_start_matches('\u{feff}').trim();
     let (digest, filename) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let filename = filename.trim_start().trim_start_matches('*');
-    if digest.len() != 64
-        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || (!filename.is_empty() && filename != installer)
-    {
+    if !filename.is_empty() && filename != installer {
         return Err("Invalid SHA-256 asset for this installer".into());
+    }
+    parse_digest(digest).map_err(|_| "Invalid SHA-256 asset for this installer".into())
+}
+
+fn parse_digest(digest: &str) -> Result<[u8; 32], String> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid SHA-256 digest".into());
     }
     let mut bytes = [0; 32];
     for (index, byte) in bytes.iter_mut().enumerate() {
