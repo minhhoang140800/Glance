@@ -222,13 +222,19 @@ impl Image {
         let mut dib = Vec::with_capacity(40 + self.pixels.len());
         dib.extend_from_slice(&40_u32.to_le_bytes()); // BITMAPINFOHEADER
         dib.extend_from_slice(&(self.width as i32).to_le_bytes());
-        dib.extend_from_slice(&(-(self.height as i32)).to_le_bytes()); // top-down
+        // Bottom-up: Windows clipboard history (Win+V) skips top-down DIBs.
+        dib.extend_from_slice(&(self.height as i32).to_le_bytes());
         dib.extend_from_slice(&1_u16.to_le_bytes());
         dib.extend_from_slice(&32_u16.to_le_bytes());
         dib.extend_from_slice(&0_u32.to_le_bytes()); // BI_RGB
         dib.extend_from_slice(&(self.pixels.len() as u32).to_le_bytes());
         dib.extend_from_slice(&[0; 16]);
-        dib.extend_from_slice(&self.pixels);
+        let stride = self.width as usize * 4;
+        if stride > 0 {
+            for row in self.pixels.chunks_exact(stride).rev() {
+                dib.extend_from_slice(row);
+            }
+        }
         dib
     }
 }
@@ -386,6 +392,9 @@ mod tests {
         ];
         let image = exporter.flatten((&graphics, &fonts, 1.0), &desktop, rect, &marks)?;
         let dib = image.dib();
+        // Bottom-up rows (positive height), the layout clipboard history accepts.
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 100);
+        assert_eq!(dib.len(), 40 + 100 * 100 * 4);
         let mut png = exporter.png(&image)?;
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let mut chunks = &png[8..];
@@ -426,7 +435,8 @@ mod tests {
                     } else {
                         [255; 4]
                     };
-                    assert_eq!(&dib[40 + start..44 + start], &expected, "DIB ({x}, {y})");
+                    let row = 40 + ((99 - y) * 100 + x) * 4;
+                    assert_eq!(&dib[row..row + 4], &expected, "DIB ({x}, {y})");
                     assert_eq!(&decoded[start..start + 4], &expected, "PNG ({x}, {y})");
                 }
             }
