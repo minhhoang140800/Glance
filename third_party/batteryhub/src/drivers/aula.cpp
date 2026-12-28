@@ -123,6 +123,9 @@ const Model kModels[] = {
     { { 0x0A, 0x00, 0x00, 0x00, 0x00, 0x34 }, L"MCHOSE G87 V2" },
     { { 0x03, 0x00, 0x00, 0x00, 0x00, 0x6A }, L"Redragon Horus Pro" },
     { { 0x03, 0x00, 0x00, 0x00, 0x03, 0xDA }, L"Redragon Horus Pro V2" },
+    // Not in M HUB: read from a Leobog Hi75C Pro on its 3554:FA09 receiver (the cable link, 258A:010C,
+    // answers the same code to its 0x82 model request).
+    { { 0x03, 0x00, 0x00, 0x00, 0x00, 0xA3 }, L"Leobog Hi75C Pro" },
 };
 
 BYTE Sum(const std::vector<BYTE>& b, size_t n) {

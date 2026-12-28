@@ -205,6 +205,18 @@ DeviceKind KindOf(const DeviceEntry& e) {
     }
 }
 
+// 258A:010C is also the cable id of the Leobog Hi75C Pro (model byte A3 to its 0x82 request, read-only).
+// Its 0x87 reply is not a battery level (it read 16 % while the receiver said 93 %): leave it alone.
+bool IsLeobogHi75c(HidDev& d, const HidColl& c) {
+    if (c.vid != 0x258A || c.pid != 0x010C || c.featLen() < 14) return false;
+    std::vector<BYTE> req(c.featLen(), 0), r;
+    const BYTE head[8] = { 0x06, 0x82, 0x01, 0x00, 0x01, 0x00, 0x06, 0x00 };
+    std::copy(head, head + 8, req.begin());
+    if (!d.SetFeature(req)) return false;
+    Sleep(30);
+    return d.GetFeature(0x06, r) && r.size() >= 14 && r[1] == 0x82 && r[13] == 0xA3;
+}
+
 }  // namespace
 
 void PollVgnClient(PollContext& ctx) {
@@ -224,6 +236,7 @@ void PollVgnClient(PollContext& ctx) {
             HidDev d;
             const bool feature = e->channel == Channel::Feature;
             if (feature ? !d.OpenFeatureOnly(*c) : !d.Open(*c)) continue;
+            if (feature && IsLeobogHi75c(d, *c)) { ctx.Claim(vid, pid); break; }
 
             Reading r;
             bool ok = feature ? QueryFeature(d, *e, r, 1000) : QueryOutput(d, *e, r, 1000);

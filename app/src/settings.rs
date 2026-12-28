@@ -124,6 +124,8 @@ enum Cmd {
     MouseAppAdd,
     MouseAppQuick(String),
     MouseAppRemove(usize),
+    /// Glance sets this mouse / keyboard (key) or leaves it to its own app.
+    DevControl(String),
     MouseRescan,
 }
 
@@ -460,7 +462,7 @@ fn paint(app: &mut App) {
     let kv = KbdView { view: st.kbd_view, fn_layer: st.kbd_fn, slot: st.kbd_slot, brush: st.kbd_brush, capture: st.kbd_capture, pending: None };
     let mut tab_mouse: Option<usize> = None;
     let mice = app.mice.snapshot();
-    let last_app = app.mice.last_app.clone();
+    let recent = app.mice.recent.clone();
     let mut rename_rect = None;
     let drag = st.row_drag.filter(|d| d.active);
     let mut rows: Vec<(u8, usize, R)> = Vec::new();
@@ -605,11 +607,11 @@ fn paint(app: &mut App) {
                     tab_mouse = t.mouse;
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
                     tab_kbd = t.kbd;
-                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&k.pending), ..kv }, cx, cw, y); } }
+                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&k.pending), ..kv }, cx, cw, y, cfg.controls(&k.kb.key)); } }
                     if let Some(m) = t.mouse {
                         y += 8.0;
                         let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
-                        y = paint_mouse(&mut x, &cfg, &mice, &last_app, v, cx, cw, y, &mut rename_rect);
+                        y = paint_mouse(&mut x, &cfg, &mice, &recent, v, cx, cw, y, &mut rename_rect);
                     }
                 }
                 // Options for every device, at the bottom.
@@ -958,12 +960,16 @@ fn swap<T>(v: &mut [T], i: usize, up: bool) {
     if up && i > 0 { v.swap(i, i - 1); } else if !up && i + 1 < v.len() { v.swap(i, i + 1); }
 }
 
-fn pick(folder: bool, filter: &[(&str, &str)], title: &str) -> Option<String> {
+fn pick(folder: bool, filter: &[(&str, &str)], title: &str) -> Option<String> { pick_ex(folder, filter, title, false) }
+
+/// `keep_links`: a picked shortcut is returned as the .lnk itself (its arguments matter), not its target.
+fn pick_ex(folder: bool, filter: &[(&str, &str)], title: &str, keep_links: bool) -> Option<String> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let mut opts = dlg.GetOptions().ok()?;
         opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
         if folder { opts |= FOS_PICKFOLDERS; }
+        if keep_links { opts |= FOS_NODEREFERENCELINKS; }
         let _ = dlg.SetOptions(opts);
         let t = win::wide(title);
         let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
@@ -1165,6 +1171,14 @@ fn run(app: &mut App, cmd: Cmd) {
             app.apply_mouse(None);
             changed = false;
         }
+        Cmd::DevControl(key) => {
+            let off = app.cfg.controls(&key);
+            if off { app.cfg.glance_off.push(key.clone()); } else { app.cfg.glance_off.retain(|k| *k != key); }
+            app.cfg.save();
+            crate::log(&format!("{key}: Glance {} it", if off { "no longer sets" } else { "sets" }));
+            if off { app.mice.release(&key); app.apply_mouse(None); } else { app.apply_mouse(Some(&key)); }
+            changed = false;
+        }
         c @ (Cmd::BtnSel(_) | Cmd::BindTab(_) | Cmd::BindMenu(_) | Cmd::MenuGroup(_) | Cmd::MenuPick(..) | Cmd::BindSet(..) | Cmd::BindRecord(_) | Cmd::BindStepRemove(..) | Cmd::BindDelayCycle(..) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
             | Cmd::MouseRepeat(_) | Cmd::MouseInterval(..) | Cmd::MouseAppAdd | Cmd::MouseAppQuick(_) | Cmd::MouseAppRemove(_) | Cmd::MouseRescan) => {
             run_mouse(app, c);
@@ -1277,7 +1291,7 @@ fn stepper(x: &mut Ctx, right: f32, y: f32, text: &str, minus: Cmd, plus: Cmd, c
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::State, last_app: &str, v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
+fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::State, recent: &[String], v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
     let Some(mc) = cfg.mice.get(v.sel) else { return y };
     let live = st.mice.iter().find(|l| l.mouse.key == mc.key);
     // Link and the last error (battery and name are in the card above).
@@ -1288,8 +1302,14 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
             match &l.error { Some(e) => (format!("Settings · {link} · {}", crate::config::short(e, 60)), true), None => (format!("Settings · {link}"), false) }
         }
     };
-    x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if warn { ORANGE } else { MUTED }, Align::Left);
+    x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if warn && cfg.controls(&mc.key) { ORANGE } else { MUTED }, Align::Left);
     y += 28.0;
+    // Glance can leave the mouse to its own app (ATK HUB, G HUB...).
+    let on = cfg.controls(&mc.key);
+    x.label(cx, y, cw - 60.0, "Glance sets this mouse", if on { "Profiles, settings and button bindings" } else { "Off: its own app sets it; Glance only shows the battery" });
+    x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::DevControl(mc.key.clone()), "");
+    y += ROW + 4.0;
+    if !on { return y; }
     // Profile tabs
     let tab = v.tab.min(mc.profiles.len().saturating_sub(1));
     let tw = (cw - 3.0 * 8.0) / 4.0;
@@ -1312,14 +1332,18 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
             let w = 34.0 + a.chars().count() as f32 * 7.0;
             if px + w > cx + cw { px = cx + 80.0; row_y += 38.0; }
             let r = R::new(px, row_y, w, 30.0);
-            x.c.fill(r, 8.0, CARD);
+            // The whole chip removes the app (the cross alone was a small target).
+            let id = x.id(Cmd::MouseAppRemove(i));
+            let hot = x.hot(id);
+            x.c.fill(r, 8.0, if hot { CARD_HOVER } else { CARD });
             x.c.text(a, R::new(r.x + 10.0, r.y, r.w - 30.0, r.h), Font::Small, TEXT, Align::Left);
-            x.icon_button(R::new(r.right() - 24.0, r.y + 3.0, 22.0, 24.0), Icon::Close, Cmd::MouseAppRemove(i), "Remove", true);
+            x.c.icon(Icon::Close, r.right() - 13.0, r.cy(), 15.0, if hot { ORANGE } else { MUTED });
+            x.hits.push(Hit { id, r, tip: format!("Remove {a}"), focusable: true });
             px += w + 6.0;
         }
-        let quick = !last_app.is_empty() && !p.apps.iter().any(|a| a == last_app);
+        // Apps that were in front lately (open the game, come back, click it).
         let mut items: Vec<(String, Cmd)> = Vec::new();
-        if quick { items.push((format!("+ {}", crate::config::short(last_app, 20)), Cmd::MouseAppQuick(last_app.to_string()))); }
+        for a in recent.iter().filter(|a| !p.apps.contains(a)).take(3) { items.push((format!("+ {}", crate::config::short(a, 20)), Cmd::MouseAppQuick(a.clone()))); }
         items.push(("Add app…".into(), Cmd::MouseAppAdd));
         for (t, c) in items {
             let w = 26.0 + t.chars().count() as f32 * 7.2;
@@ -1330,9 +1354,12 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
         y = row_y - 9.0 + ROW;
     }
     y += 4.0; x.divider(cx, y, cw); y += 8.0;
+    // Button bindings first, then the sensor settings.
+    y = buttons_section(x, p, &mc.key, v, cx, cw, y, field_rect);
+    y += 4.0; x.divider(cx, y, cw); y += 8.0;
     let Some(caps) = caps else {
         x.c.text("Connect the mouse to change its settings", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
-        return buttons_section(x, p, &mc.key, v, cx, cw, y + ROW + 8.0, field_rect);
+        return y + ROW;
     };
     // DPI stages: dot = default stage (and its LED colour), box = value (click to type).
     x.label(cx, y, 80.0, "DPI", "");
@@ -1414,8 +1441,7 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
         }
         y += ROW;
     }
-    y += 4.0; x.divider(cx, y, cw); y += 8.0;
-    buttons_section(x, p, &mc.key, v, cx, cw, y, field_rect)
+    y
 }
 
 /// Ready-made assignments by group: (group, [(label, binding)]).
@@ -1821,9 +1847,18 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
         }
         Cmd::MouseAppAdd => {
             app.defer(move || {
-                if let Some(path) = pick(false, &[("Apps", "*.exe")], "Choose an app") {
-                    let exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-                    with_app(|a| { if let Some(p) = a.cfg.mice.get_mut(m).and_then(|c| c.profiles.get_mut(t)) { if !p.apps.contains(&exe) { p.apps.push(exe); } } mouse_saved(a, m); });
+                // Games on the desktop are shortcuts (.lnk) or Steam links (.url): find the exes they run.
+                if let Some(path) = pick_ex(false, &[("Apps, shortcuts and games", "*.exe;*.lnk;*.url"), ("All files", "*.*")], "Choose an app or game", true) {
+                    let exes = crate::apppick::exes_for(&path);
+                    crate::log(&format!("mouse profile {}: {} -> {:?}", t + 1, path, exes));
+                    with_app(|a| {
+                        if exes.is_empty() {
+                            set_message(a, "No app found in that shortcut: open the app, come back and click + its name".into(), true);
+                            return;
+                        }
+                        if let Some(p) = a.cfg.mice.get_mut(m).and_then(|c| c.profiles.get_mut(t)) { for e in exes { if !p.apps.contains(&e) { p.apps.push(e); } } }
+                        mouse_saved(a, m);
+                    });
                 }
             });
             return;
@@ -1862,7 +1897,7 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
         }
         Cmd::MouseInterval(b, d) => { let bb = p.bind_mut(b); bb.interval_ms = (bb.interval_ms as i32 + d).clamp(10, 1000) as u32; }
         Cmd::MouseAppQuick(exe) => { if !p.apps.contains(&exe) { p.apps.push(exe); } }
-        Cmd::MouseAppRemove(i) => { if i < p.apps.len() { p.apps.remove(i); } }
+        Cmd::MouseAppRemove(i) => { if i < p.apps.len() { crate::log(&format!("mouse profile {}: app {} removed", t + 1, p.apps[i])); p.apps.remove(i); } }
         _ => return,
     }
     mouse_saved(app, m);
@@ -1894,7 +1929,7 @@ pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mo
     let v = MouseView { sel, tab, field: None, btn: MButton::Forward, bind_tab: 2, capture: None, menu: if tab == 1 { Some((MButton::Forward, 3)) } else { None } };
     let mut y = 22.0;
     if let Some(i) = cfg.devices.iter().position(|d| d.kind == "mouse") { y = device_card(&mut x, cfg, &crate::state::Snapshot::default(), i, None, &mut fr, 28.0, cw, y) + 8.0; }
-    let end = paint_mouse(&mut x, cfg, st, "game.exe", v, 28.0, cw, y, &mut fr);
+    let end = paint_mouse(&mut x, cfg, st, &["game.exe".to_string()], v, 28.0, cw, y, &mut fr);
     if let Some(ov) = MENU.with(|m| m.borrow_mut().take()) { draw_menu(&mut x, ov); }
     end
 }
@@ -1955,16 +1990,23 @@ fn stop_kbd_capture(app: &mut App) {
 }
 
 /// Keyboard tab: lighting, then the board with per-key colours or the key map.
-fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, kc: Option<&crate::config::KbdCfg>, v: KbdView, cx: f32, cw: f32, mut y: f32) -> f32 {
+fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, kc: Option<&crate::config::KbdCfg>, v: KbdView, cx: f32, cw: f32, mut y: f32, on: bool) -> f32 {
     use glance_mouse::akko::MODES;
     let busy = k.busy.clone();
+    let head = if k.kb.firmware.is_empty() { "Cable".to_string() } else { format!("Cable · firmware {}", k.kb.firmware) };
     let line = match (&busy, &k.error) {
-        (Some(b), _) => (format!("Cable · firmware {} · {b}", k.kb.firmware), false),
-        (None, Some(e)) => (format!("Cable · firmware {} · {}", k.kb.firmware, crate::config::short(e, 50)), true),
-        _ => (format!("Cable · firmware {}", k.kb.firmware), false),
+        (Some(b), _) => (format!("{head} · {b}"), false),
+        (None, Some(e)) => (format!("{head} · {}", crate::config::short(e, 50)), true),
+        _ => (head, false),
     };
     x.c.text(&line.0, R::new(cx, y, cw, 22.0), Font::Small, if line.1 { ORANGE } else if busy.is_some() { MINT } else { MUTED }, Align::Left);
     y += 30.0;
+    x.label(cx, y, cw - 60.0, "Glance sets this keyboard", if on { "Lighting and key map" } else { "Off: its own app sets it" });
+    x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::DevControl(k.kb.key.clone()), "");
+    y += ROW + 4.0;
+    if !on { return y; }
+    // Keyboards whose lighting Glance does not set (Leobog): the key map only.
+    if !glance_mouse::akko::has_lighting(&k.kb) { return paint_board(x, ki, k, kc, KbdView { view: 1, ..v }, cx, cw, y, false); }
     let Some(l) = k.light else {
         x.c.text("Lighting could not be read", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
         return y + ROW;
@@ -2008,10 +2050,17 @@ fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, kc: Option<
         }
         y += ROW;
     }
-    let Some(layout) = glance_mouse::akko::layout(&k.kb) else { return y };
     y += 4.0; x.divider(cx, y, cw); y += 12.0;
+    paint_board(x, ki, k, kc, v, cx, cw, y, true)
+}
+
+/// The board drawing: per-key colours (`colours` boards only) or the key map with the chosen key.
+fn paint_board(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, kc: Option<&crate::config::KbdCfg>, v: KbdView, cx: f32, cw: f32, mut y: f32, colours: bool) -> f32 {
+    let busy = k.busy.clone();
+    let Some(layout) = glance_mouse::akko::layout(&k.kb) else { return y };
     // Colours | Keys, and the layer for keys.
-    let items: Vec<(String, Cmd, bool)> = vec![("Per-key colours".into(), Cmd::KbdView(0), v.view == 0), ("Keys".into(), Cmd::KbdView(1), v.view == 1)];
+    let mut items: Vec<(String, Cmd, bool)> = vec![("Per-key colours".into(), Cmd::KbdView(0), v.view == 0), ("Keys".into(), Cmd::KbdView(1), v.view == 1)];
+    if !colours { items.remove(0); }
     let mut bx = cx;
     for (t, c, on) in items { let w = 24.0 + t.chars().count() as f32 * 7.2; x.button(R::new(bx, y, w, 30.0), &t, c, on, ""); bx += w + 6.0; }
     if v.view == 1 {
@@ -2134,7 +2183,9 @@ fn run_kbd(app: &mut App, cmd: Cmd) {
         Cmd::KbdLayer(f) => { stop_kbd_capture(app); if let Some(s) = app.settings.as_mut() { s.kbd_fn = f; } }
         Cmd::KbdKey(slot) => {
             let view = app.settings.as_ref().map(|s| s.kbd_view).unwrap_or(0);
-            if view == 0 {
+            // Boards without per-key colours only show their keys.
+            let keys_only = live.as_ref().map(|k| !glance_mouse::akko::has_lighting(&k.kb)).unwrap_or(false);
+            if view == 0 && !keys_only {
                 let Some(k) = &live else { return };
                 let brush = app.settings.as_ref().map(|s| s.kbd_brush).unwrap_or(0);
                 let fill = k.light.map(|l| l.color).unwrap_or(0xF1F3F6);
@@ -2199,13 +2250,15 @@ pub fn preview_keyboard(c: &mut Canvas, view: u8) -> f32 {
     let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover: Id::None };
     let (kb, light) = glance_mouse::akko::demo();
     let mut k = crate::mouse::KbdLive::new(kb, Ok(light));
-    let base: Vec<glance_mouse::akko::KeyCode> = (0..128u8).map(|i| [0, 0, 0x04 + i % 26, 0]).collect();
+    let mut base: Vec<glance_mouse::akko::KeyCode> = (0..128u8).map(|i| [0, 0, 0x04 + i % 26, 0]).collect();
+    // view 2: the Leobog Hi75C (keys only) with its factory key map.
+    if view == 2 { let (kb, b) = glance_mouse::akko::demo_leobog(); k = crate::mouse::KbdLive::new(kb, Err(String::new())); base = b; }
     k.base = Some(base.clone());
     k.fnl = Some(vec![[0; 4]; 128]);
     let colors: Vec<u32> = (0..128).map(|i| STAGE_COLORS[(i / 6) % STAGE_COLORS.len()]).collect();
     let kc = crate::config::KbdCfg { key: k.kb.key.clone(), colors };
-    let pending = [(false, 8u8)];
-    let v = KbdView { view, fn_layer: false, slot: if view == 1 { Some(8) } else { None }, brush: STAGE_COLORS[6], capture: false, pending: Some(&pending) };
+    let pending = [(false, if view == 2 { 9u8 } else { 8 })];
+    let v = KbdView { view, fn_layer: false, slot: if view >= 1 { Some(if view == 2 { 9 } else { 8 }) } else { None }, brush: STAGE_COLORS[6], capture: false, pending: Some(&pending) };
     let cw = W - NAV_W - 56.0;
-    paint_keyboard(&mut x, 0, &k, Some(&kc), v, 28.0, cw, 22.0)
+    paint_keyboard(&mut x, 0, &k, Some(&kc), v, 28.0, cw, 22.0, true)
 }

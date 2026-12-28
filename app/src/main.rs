@@ -4,6 +4,7 @@
 mod actions;
 mod alerts;
 mod app;
+mod apppick;
 mod config;
 mod elevate;
 mod gfx;

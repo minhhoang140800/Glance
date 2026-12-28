@@ -11,7 +11,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 
 # 0. Prepare local Rust GNU + MinGW + Inno Setup environment (same as scripts/env.sh)
 $mingwBin = if ($env:GLANCE_MINGW) { $env:GLANCE_MINGW } else { 'D:\GlanceTools\mingw64\bin' }
-$rustBin = 'C:\Program Files\Rust stable GNU 1.100\bin'
+$rustBin = if ($env:GLANCE_RUST) { $env:GLANCE_RUST } else { Get-ChildItem -Directory 'C:\Program Files\Rust stable GNU *' | Sort-Object { [version]($_.Name -replace '^Rust stable GNU ', '') } | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName 'bin' } }
 $innoDirs = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6'),
     'C:\Program Files (x86)\Inno Setup 6',

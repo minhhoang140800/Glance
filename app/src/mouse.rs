@@ -53,7 +53,9 @@ pub struct KbdLive {
 
 impl KbdLive {
     pub fn new(kb: glance_mouse::akko::Keyboard, light: Result<glance_mouse::akko::Light, String>) -> KbdLive {
-        KbdLive { kb, light: light.as_ref().ok().copied(), error: light.err(), profile: None, base: None, fnl: None, orig_base: None, orig_fn: None, busy: None, pending: Vec::new() }
+        // Boards whose lighting Glance does not set have no lighting error to show.
+        let error = if glance_mouse::akko::has_lighting(&kb) { light.as_ref().err().cloned() } else { None };
+        KbdLive { kb, light: light.as_ref().ok().copied(), error, profile: None, base: None, fnl: None, orig_base: None, orig_fn: None, busy: None, pending: Vec::new() }
     }
 }
 
@@ -75,6 +77,8 @@ enum Cmd {
     Scan,
     /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it.
     Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
+    /// Glance stops setting mouse `key` (it is not given its profile again when it comes back).
+    Release { key: String },
     /// New lighting for keyboard `key`.
     Light { kb: glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light },
     KbdLoad { kb: glance_mouse::akko::Keyboard },
@@ -87,6 +91,8 @@ pub struct Mice {
     pub state: Arc<Mutex<State>>,
     /// Lower-case exe of the last foreground app that is not Glance.
     pub last_app: String,
+    /// Apps that were in front lately, newest first (quick picks for profiles).
+    pub recent: Vec<String>,
     /// Settings › Mouse is showing this (mouse key, profile tab): it wins over the foreground rule.
     pub editing: Option<(String, usize)>,
 }
@@ -163,10 +169,11 @@ impl Mice {
             let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         MAIN.store(main_raw, std::sync::atomic::Ordering::Relaxed);
-        Mice { tx, state, last_app: String::new(), editing: None }
+        Mice { tx, state, last_app: String::new(), recent: Vec::new(), editing: None }
     }
 
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
+    pub fn release(&self, key: &str) { let _ = self.tx.send(Cmd::Release { key: key.to_string() }); }
 
     pub fn set_light(&self, kb: &glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light) { let _ = self.tx.send(Cmd::Light { kb: kb.clone(), light }); }
     pub fn load_keys(&self, kb: &glance_mouse::akko::Keyboard) { self.busy(kb, "reading the keys…"); let _ = self.tx.send(Cmd::KbdLoad { kb: kb.clone() }); }
@@ -187,6 +194,7 @@ impl Mice {
         let st = self.snapshot();
         for l in &st.mice {
             let Some(mc) = cfg.mouse(&l.mouse.key) else { continue };
+            if !cfg.controls(&l.mouse.key) { continue; }
             let want = self.wanted(cfg, &l.mouse.key);
             let store = store_key == Some(l.mouse.key.as_str());
             if want != l.active || store {
@@ -200,12 +208,12 @@ impl Mice {
     /// Button bindings of the profile in use on the first connected, configured mouse.
     /// Family of the mouse whose bindings are in use (see `bindings`).
     pub fn bindings_family(&self, cfg: &crate::config::Config) -> Option<glance_mouse::Family> {
-        self.snapshot().mice.iter().find(|l| cfg.mouse(&l.mouse.key).is_some()).map(|l| l.mouse.family)
+        self.snapshot().mice.iter().find(|l| cfg.mouse(&l.mouse.key).is_some() && cfg.controls(&l.mouse.key)).map(|l| l.mouse.family)
     }
 
     pub fn bindings(&self, cfg: &crate::config::Config) -> Option<MouseProfile> {
         let st = self.snapshot();
-        st.mice.iter().find_map(|l| cfg.mouse(&l.mouse.key).and_then(|m| m.profiles.get(self.wanted(cfg, &l.mouse.key)).cloned()))
+        st.mice.iter().filter(|l| cfg.controls(&l.mouse.key)).find_map(|l| cfg.mouse(&l.mouse.key).and_then(|m| m.profiles.get(self.wanted(cfg, &l.mouse.key)).cloned()))
     }
 }
 
@@ -342,6 +350,7 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
                 drop(st);
                 post(main);
             }
+            Some(Cmd::Release { key }) => { wanted.remove(&key); }
             Some(Cmd::Apply { key, profile, s, store }) => {
                 let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());
                 wanted.insert(key.clone(), (profile, s.clone()));

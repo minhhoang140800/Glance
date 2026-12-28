@@ -1322,7 +1322,13 @@ impl App {
             crate::mouse::WM_APP_MOUSE => { self.mouse_changed(); Some(LRESULT(0)) }
             crate::mouse::WM_APP_FOREGROUND => {
                 let exe = crate::mouse::foreground_exe();
-                if !exe.is_empty() && exe != "glance.exe" && exe != self.mice.last_app { self.mice.last_app = exe; self.apply_mouse(None); }
+                if !exe.is_empty() && exe != "glance.exe" && exe != self.mice.last_app {
+                    // Shell windows are not apps a profile would follow.
+                    const SHELL: [&str; 6] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe", "lockapp.exe"];
+                    if !SHELL.contains(&exe.as_str()) { self.mice.recent.retain(|e| *e != exe); self.mice.recent.insert(0, exe.clone()); self.mice.recent.truncate(6); }
+                    self.mice.last_app = exe;
+                    self.apply_mouse(None);
+                }
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {

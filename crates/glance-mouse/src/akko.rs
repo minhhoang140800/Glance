@@ -30,7 +30,15 @@ pub struct Keyboard {
     pub firmware: String,
     pub(crate) path: Vec<u16>,
     pub(crate) feat_len: u16,
+    pub(crate) board: Board,
 }
+
+/// Which protocol a keyboard speaks. Leobog boards (`leobog.rs`) only take key maps from Glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Board { Akko, Leobog }
+
+/// Whether Glance sets this keyboard's lighting (and per-key colours).
+pub fn has_lighting(k: &Keyboard) -> bool { k.board == Board::Akko }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Light {
@@ -95,12 +103,23 @@ pub const LAYOUT_3098B: &[KeyPos] = &[
 /// A sample keyboard for screenshots (`glance.exe --preview`); never talks to hardware.
 #[doc(hidden)]
 pub fn demo() -> (Keyboard, Light) {
-    (Keyboard { key: "akko:3098b".into(), name: "Akko 3098B".into(), firmware: "2.11".into(), path: vec![0], feat_len: 65 },
+    (Keyboard { key: "akko:3098b".into(), name: "Akko 3098B".into(), firmware: "2.11".into(), path: vec![0], feat_len: 65, board: Board::Akko },
      Light { mode: 13, speed: 2, brightness: 4, rainbow: false, color: 0x72DDB5, option: 0, flags: 0 })
 }
 
+/// A sample Leobog Hi75C for screenshots; never talks to hardware.
+#[doc(hidden)]
+pub fn demo_leobog() -> (Keyboard, Vec<KeyCode>) {
+    (Keyboard { key: "leobog:hi75c".into(), name: "Leobog Hi75C".into(), firmware: String::new(), path: vec![0], feat_len: 520, board: Board::Leobog }, crate::leobog::factory_base())
+}
+
 /// Drawing of the keyboard's keys, when known.
-pub fn layout(k: &Keyboard) -> Option<&'static [KeyPos]> { (k.key == "akko:3098b").then_some(LAYOUT_3098B) }
+pub fn layout(k: &Keyboard) -> Option<&'static [KeyPos]> {
+    match k.board {
+        Board::Leobog => Some(crate::leobog::LAYOUT_HI75C),
+        Board::Akko => (k.key == "akko:3098b").then_some(LAYOUT_3098B),
+    }
+}
 
 fn model(id: u32) -> Option<(&'static str, &'static str)> {
     match id { 69 => Some(("akko:3098b", "Akko 3098B")), 138 => Some(("akko:mod003", "Akko MOD003")), _ => None }
@@ -180,12 +199,15 @@ pub fn scan(colls: &[Coll]) -> Vec<Keyboard> {
         let id = u32::from_le_bytes([id[1], id[2], id[3], id[4]]);
         let Some((key, name)) = model(id) else { continue };
         let firmware = get(&d, 0x80).map(|r| { let v = ((r[2] as u16) << 8) | r[1] as u16; format!("{}.{:02x}", v >> 8, v & 0xFF) }).unwrap_or_default();
-        out.push(Keyboard { key: key.into(), name: name.into(), firmware, path: c.path.clone(), feat_len: c.feat_len });
+        out.push(Keyboard { key: key.into(), name: name.into(), firmware, path: c.path.clone(), feat_len: c.feat_len, board: Board::Akko });
     }
     out
 }
 
+const NO_LIGHTING: &str = "lighting is set in the keyboard's own app";
+
 pub fn read_light(k: &Keyboard) -> Result<Light, String> {
+    if k.board != Board::Akko { return Err(NO_LIGHTING.into()); }
     let d = open(k)?;
     let r = get(&d, 0x87)?;
     let flags = r[4] & 0x0F;
@@ -194,7 +216,8 @@ pub fn read_light(k: &Keyboard) -> Result<Light, String> {
 
 /// Effects this keyboard takes from Glance: 1..19 (20+ belong to other boards and are not safe to
 /// send). 13, the per-key picture, is reached through `write_picture`.
-pub fn modes(_k: &Keyboard) -> Vec<(u8, &'static str)> {
+pub fn modes(k: &Keyboard) -> Vec<(u8, &'static str)> {
+    if k.board != Board::Akko { return Vec::new(); }
     MODES.iter().copied().filter(|(m, _)| *m <= 19).collect()
 }
 
@@ -220,6 +243,7 @@ pub fn write_light(k: &Keyboard, l: &Light) -> Result<(), String> {
 
 /// Uploads the per-key picture (0xRRGGBB per slot, 128 slots) and shows it (mode 13).
 pub fn write_picture(k: &Keyboard, colors: &[u32]) -> Result<(), String> {
+    if k.board != Board::Akko { return Err(NO_LIGHTING.into()); }
     let d = open(k)?;
     let before = read_light(k)?;
     let mut blob = [0u8; 384];
@@ -246,11 +270,16 @@ pub fn write_picture(k: &Keyboard, colors: &[u32]) -> Result<(), String> {
 /// (on the Fn layer: same as the base layer).
 pub type KeyCode = [u8; 4];
 
-/// The profile the keyboard uses now (0..3).
-pub fn profile(k: &Keyboard) -> Result<u8, String> { let d = open(k)?; Ok(get(&d, 0x85)?[1].min(3)) }
+/// The profile the keyboard uses now (0..3; Leobog boards have one key map: 0).
+pub fn profile(k: &Keyboard) -> Result<u8, String> {
+    if k.board == Board::Leobog { return Ok(0); }
+    let d = open(k)?;
+    Ok(get(&d, 0x85)?[1].min(3))
+}
 
 /// The 128 slots of a layer (base or Fn) of `profile`.
 pub fn read_layer(k: &Keyboard, profile: u8, fn_layer: bool) -> Result<Vec<KeyCode>, String> {
+    if k.board == Board::Leobog { return if profile == 0 { crate::leobog::read_layer(k, fn_layer) } else { Err("no such profile".into()) }; }
     let d = open(k)?;
     let op = if fn_layer { 0x90 } else { 0x89 };
     let mut raw = Vec::with_capacity(512);
@@ -260,6 +289,7 @@ pub fn read_layer(k: &Keyboard, profile: u8, fn_layer: bool) -> Result<Vec<KeyCo
 
 /// Writes a whole layer (slots 0..125 travel; 126/127 are not part of the upload) and reads it back.
 pub fn write_layer(k: &Keyboard, profile: u8, fn_layer: bool, slots: &[KeyCode]) -> Result<(), String> {
+    if k.board == Board::Leobog { return if profile == 0 { crate::leobog::write_layer(k, fn_layer, slots) } else { Err("no such profile".into()) }; }
     if slots.len() < 126 { return Err("key map too short".into()); }
     let d = open(k)?;
     let mut matrix = [0u8; 512];

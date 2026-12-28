@@ -109,7 +109,7 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         imports: Vec::new(),
         keyboards: Vec::new(),
     };
-    for (name, view) in [("keyboard-colours", 0u8), ("keyboard-keys", 1)] {
+    for (name, view) in [("keyboard-colours", 0u8), ("keyboard-keys", 1), ("keyboard-leobog", 2)] {
         render(&dir.join(format!("{name}.png")), 584.0, 820.0, |c| { crate::settings::preview_keyboard(c, view); })?;
     }
     for (name, sel, tab) in [("mouse-g304", 0, 0), ("mouse-vxe", 1, 1)] {

@@ -2,7 +2,7 @@
 # gcc breaks when its own install path contains spaces, so WinLibs is reached through a junction:
 #   mklink /J D:\GlanceTools\mingw64 "<WinLibs>\mingw64"
 WINLIBS="${GLANCE_MINGW:-/d/GlanceTools/mingw64/bin}"
-RUSTBIN="/c/Program Files/Rust stable GNU 1.100/bin"
+RUSTBIN="${GLANCE_RUST:-$(ls -d "/c/Program Files/Rust stable GNU "*/bin 2>/dev/null | sort -V | tail -1)}"
 INNO="$LOCALAPPDATA/Programs/Inno Setup 6"
 export PATH="$WINLIBS:$RUSTBIN:$INNO:$PATH"
 export CC=x86_64-w64-mingw32-gcc

@@ -231,6 +231,9 @@ pub struct Config {
     pub mice: Vec<MouseCfg>,
     /// Keyboards with a per-key colour picture made in Glance.
     pub keyboards: Vec<KbdCfg>,
+    /// Mice and keyboards (by key) Glance leaves to their own app: no settings, profiles or button
+    /// bindings are sent; batteries still show.
+    pub glance_off: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -273,6 +276,7 @@ impl Default for Config {
             tray_strip: false,
             mice: Vec::new(),
             keyboards: Vec::new(),
+            glance_off: Vec::new(),
         }
     }
 }
@@ -338,6 +342,9 @@ impl Config {
     }
 
     pub fn mouse(&self, key: &str) -> Option<&MouseCfg> { self.mice.iter().find(|m| m.key == key) }
+
+    /// Whether Glance sets this mouse or keyboard (see `glance_off`).
+    pub fn controls(&self, key: &str) -> bool { !self.glance_off.iter().any(|k| k == key) }
 
     /// The keyboard's picture settings, created (every key `fill`) on first use.
     pub fn keyboard_mut(&mut self, key: &str, fill: u32) -> &mut KbdCfg {

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 pub mod hid;
 pub mod akko;
 mod atk;
+mod leobog;
 mod logitech;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,6 +162,7 @@ pub fn diag() -> String {
     }
     s.push_str(&logitech::diag_extra(&mice));
     // Keyboards: identity and lighting only (reading the key map takes several seconds).
+    for k in leobog::scan(&colls) { s.push_str(&format!("- keyboard {} [{}] key map {}\n", k.name, k.key, akko::read_layer(&k, 0, false).map(|l| format!("read, {} keys set", l.iter().filter(|c| **c != [0; 4]).count())).unwrap_or_else(|e| e))); }
     for k in akko::scan(&colls) { s.push_str(&format!("- keyboard {} [{}] firmware {} light {:?}\n", k.name, k.key, k.firmware, akko::read_light(&k))); }
     // Devices Glance may support next (Leobog / SinoWealth 258A, Compx 3554 / 373B, ATK 320F, BIGBIG WON 413D).
     for c in colls.iter().filter(|c| matches!(c.vid, 0x258A | 0x3554 | 0x413D | 0x373B | 0x320F)) {
@@ -197,7 +199,12 @@ pub fn demo_mice() -> Vec<Mouse> {
 }
 
 /// Keyboards whose lighting Glance can set (Akko on RoYuan firmware).
-pub fn scan_keyboards() -> Vec<akko::Keyboard> { akko::scan(&hid::enumerate()) }
+pub fn scan_keyboards() -> Vec<akko::Keyboard> {
+    let colls = hid::enumerate();
+    let mut v = akko::scan(&colls);
+    v.extend(leobog::scan(&colls));
+    v
+}
 
 /// Whether the receiver or cable `m` was found on is still plugged in (the mouse itself may be asleep).
 pub fn present(m: &Mouse) -> bool {
