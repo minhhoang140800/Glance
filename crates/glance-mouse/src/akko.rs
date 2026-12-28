@@ -174,7 +174,7 @@ fn open(k: &Keyboard) -> Result<Dev, String> {
 
 pub fn scan(colls: &[Coll]) -> Vec<Keyboard> {
     let mut out = Vec::new();
-    for c in colls.iter().filter(|c| c.vid == 0x3151 && c.pid == 0x4002 && c.page == 1 && c.usage == 6 && c.feat_len >= 64 && c.interface() == Some(0)) {
+    for c in colls.iter().filter(|c| c.vid == 0x3151 && c.pid == 0x4002 && c.page == 1 && c.usage == 6 && c.feat_len >= 65 && c.interface() == Some(0)) {
         let Some(d) = Dev::open(c) else { continue };
         let Ok(id) = get(&d, 0x8F) else { continue };
         let id = u32::from_le_bytes([id[1], id[2], id[3], id[4]]);

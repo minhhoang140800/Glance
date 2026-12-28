@@ -174,7 +174,6 @@ pub struct Settings {
     kbd_slot: Option<u8>,
     kbd_brush: u32,
     kbd_capture: bool,
-    kbd_pending: Vec<(bool, u8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +188,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, first_show: true, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None, kbd_sel: None, kbd_view: 0, kbd_fn: false, kbd_slot: None, kbd_brush: STAGE_COLORS[6], kbd_capture: false, kbd_pending: Vec::new() }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, first_show: true, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None, kbd_sel: None, kbd_view: 0, kbd_fn: false, kbd_slot: None, kbd_brush: STAGE_COLORS[6], kbd_capture: false }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -458,7 +457,6 @@ fn paint(app: &mut App) {
     let (mouse_tab, dev_sel, btn_sel, bind_tab, bind_capture, menu) = (st.mouse_tab, st.dev_sel, st.btn_sel, st.bind_tab, st.bind_capture, st.menu);
     let mut menu_hot: Option<usize> = None;
     let mut tab_kbd: Option<usize> = None;
-    let kbd_pending = st.kbd_pending.clone();
     let kv = KbdView { view: st.kbd_view, fn_layer: st.kbd_fn, slot: st.kbd_slot, brush: st.kbd_brush, capture: st.kbd_capture, pending: None };
     let mut tab_mouse: Option<usize> = None;
     let mice = app.mice.snapshot();
@@ -607,7 +605,7 @@ fn paint(app: &mut App) {
                     tab_mouse = t.mouse;
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
                     tab_kbd = t.kbd;
-                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&kbd_pending), ..kv }, cx, cw, y); } }
+                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&k.pending), ..kv }, cx, cw, y); } }
                     if let Some(m) = t.mouse {
                         y += 8.0;
                         let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
@@ -878,8 +876,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 if !(down || vk == VK_SNAPSHOT.0 as u32) || (down && (lp.0 >> 30) & 1 == 1) { return Some(LRESULT(0)); }
                 if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU].iter().any(|k| k.0 as u32 == vk) { return Some(LRESULT(0)); }
-                st.kbd_capture = false;
-                app.register_hotkeys();
+                stop_kbd_capture(app);
                 if vk == VK_ESCAPE.0 as u32 { win::invalidate(hwnd); return Some(LRESULT(0)); }
                 let key = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
                 let mut mods = Vec::new();
@@ -888,7 +885,8 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
                 if key(VK_LMENU) { mods.push(0xE2); } else if key(VK_RMENU) { mods.push(0xE6); }
                 if key(VK_LWIN) { mods.push(0xE3); } else if key(VK_RWIN) { mods.push(0xE7); }
                 if mods.len() > 1 { set_message(app, "The keyboard stores one modifier per key".into(), true); return Some(LRESULT(0)); }
-                match keycode_from_vk(vk as u16, &mods) { Some(c) => kbd_assign(app, c), None => set_message(app, "That key cannot be stored in the keyboard".into(), true) }
+                let extended = (lp.0 >> 24) & 1 == 1;
+                match keycode_from_vk(vk as u16, extended, &mods) { Some(c) => kbd_assign(app, c), None => set_message(app, "That key cannot be stored in the keyboard".into(), true) }
                 return Some(LRESULT(0));
             }
             if let Some((b, rec)) = st.bind_capture {
@@ -942,6 +940,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         }
         WM_CLOSE => {
             st.bind_capture = None;
+            st.kbd_capture = false;
             st.close_editor();
             st.close_rename();
             st.message = None;
@@ -1007,7 +1006,7 @@ fn run(app: &mut App, cmd: Cmd) {
     if !matches!(cmd, Cmd::BindMenu(_) | Cmd::MenuGroup(_) | Cmd::MenuPick(..)) { if let Some(s) = app.settings.as_mut() { s.menu = None; } }
     let cmd_kind = if matches!(cmd, Cmd::ActMove(..) | Cmd::ActRemove(_) | Cmd::DevMove(..) | Cmd::DevForget(_) | Cmd::MetricMove(..)) { ListEdit::Yes } else { ListEdit::No };
     match cmd {
-        Cmd::Page(p) => { if app.settings.as_mut().and_then(|s| s.bind_capture.take()).is_some() { app.register_hotkeys(); } if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } app.apply_mouse(None); if p == PAGE_MOUSE { app.mice.rescan(); } changed = false; }
+        Cmd::Page(p) => { stop_kbd_capture(app); if app.settings.as_mut().and_then(|s| s.bind_capture.take()).is_some() { app.register_hotkeys(); } if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } app.apply_mouse(None); if p == PAGE_MOUSE { app.mice.rescan(); } changed = false; }
         Cmd::Autostart => {
             let cur = app.settings.as_ref().and_then(|s| s.autostart).unwrap_or(false);
             if crate::elevate::set_autostart(!cur) {
@@ -1153,6 +1152,7 @@ fn run(app: &mut App, cmd: Cmd) {
             changed = false;
         }
         Cmd::DevTab(ti, _) => {
+            stop_kbd_capture(app);
             let tabs = device_tabs(&app.cfg, &app.shared.snapshot(), &app.mice.snapshot());
             let mut stop = false;
             if let Some(s) = app.settings.as_mut() {
@@ -1910,7 +1910,9 @@ fn hid_name(u: u8) -> String {
         0xE4 => "Right Ctrl".into(), 0xE5 => "Right Shift".into(), 0xE6 => "Right Alt".into(), 0xE7 => "Right Win".into(),
         0x53 => "Num Lock".into(), 0x54 => "Num /".into(), 0x55 => "Num *".into(), 0x56 => "Num -".into(), 0x57 => "Num +".into(), 0x58 => "Num Enter".into(),
         0x59..=0x61 => format!("Num {}", u - 0x58), 0x62 => "Num 0".into(), 0x63 => "Num .".into(), 0x39 => "Caps Lock".into(), 0x46 => "Print Screen".into(),
-        _ => (0u16..=0xFF).find(|vk| crate::mouse::vk_usage(*vk) == Some(u)).and_then(crate::macros::vk_text).unwrap_or_else(|| format!("Key {u:#04x}")),
+        0x2D => "-".into(), 0x2E => "=".into(), 0x2F => "[".into(), 0x30 => "]".into(), 0x31 => "\\".into(), 0x33 => ";".into(), 0x34 => "'".into(),
+        0x35 => "`".into(), 0x36 => ",".into(), 0x37 => ".".into(), 0x38 => "/".into(), 0x47 => "Scroll Lock".into(), 0x48 => "Pause".into(), 0x65 => "Menu".into(),
+        _ => (0u16..=0xFF).find(|vk| kbd_hid(*vk, false) == Some(u)).and_then(crate::macros::vk_text).unwrap_or_else(|| format!("Key {u:#04x}")),
     }
 }
 
@@ -1927,9 +1929,29 @@ fn keycode_label(c: glance_mouse::akko::KeyCode, fn_layer: bool) -> String {
 }
 
 /// A key or combination pressed while recording, as a key-map value (one modifier at most).
-fn keycode_from_vk(vk: u16, mods: &[u8]) -> Option<glance_mouse::akko::KeyCode> {
-    let u = crate::mouse::vk_usage(vk)?;
+fn keycode_from_vk(vk: u16, extended: bool, mods: &[u8]) -> Option<glance_mouse::akko::KeyCode> {
+    let u = kbd_hid(vk, extended)?;
     Some([0, mods.first().copied().unwrap_or(0), u, 0])
+}
+
+/// HID usage of a Windows virtual key for the keyboard's key map (the number-pad Enter is the
+/// extended Enter).
+fn kbd_hid(vk: u16, extended: bool) -> Option<u8> {
+    Some(match vk {
+        0x0D if extended => 0x58,
+        0x14 => 0x39, 0x13 => 0x48, 0x91 => 0x47, 0x90 => 0x53, 0x5D => 0x65,
+        0xBA => 0x33, 0xBB => 0x2E, 0xBC => 0x36, 0xBD => 0x2D, 0xBE => 0x37, 0xBF => 0x38, 0xC0 => 0x35,
+        0xDB => 0x2F, 0xDC => 0x31, 0xDD => 0x30, 0xDE => 0x34,
+        0x60 => 0x62, 0x61..=0x69 => (vk - 0x61 + 0x59) as u8, 0x6A => 0x55, 0x6B => 0x57, 0x6D => 0x56, 0x6E => 0x63, 0x6F => 0x54,
+        _ => return crate::mouse::vk_usage(vk),
+    })
+}
+
+/// Ends recording a key (any way: key pressed, another key chosen, tab or page changed, window
+/// closed) and gives Glance its shortcuts back.
+fn stop_kbd_capture(app: &mut App) {
+    let was = app.settings.as_mut().map(|s| std::mem::replace(&mut s.kbd_capture, false)).unwrap_or(false);
+    if was { app.register_hotkeys(); }
 }
 
 /// Keyboard tab: lighting, then the board with per-key colours or the key map.
@@ -2094,9 +2116,9 @@ fn kbd_assign(app: &mut App, code: glance_mouse::akko::KeyCode) {
         if let Some(k) = st.keyboards.get_mut(i) {
             let layer = if fnl { k.fnl.as_mut() } else { k.base.as_mut() };
             if let Some(l) = layer { l[slot as usize] = code; }
+            if !k.pending.contains(&(fnl, slot)) { k.pending.push((fnl, slot)); }
         }
     }
-    if !s.kbd_pending.contains(&(fnl, slot)) { s.kbd_pending.push((fnl, slot)); }
     win::invalidate(s.surface.hwnd);
 }
 
@@ -2105,10 +2127,11 @@ fn run_kbd(app: &mut App, cmd: Cmd) {
     let live = kbd_live(app);
     match cmd {
         Cmd::KbdView(v) => {
+            stop_kbd_capture(app);
             if let Some(s) = app.settings.as_mut() { s.kbd_view = v; s.kbd_slot = None; }
             if v == 1 { if let Some(k) = &live { if k.base.is_none() && k.busy.is_none() { app.mice.load_keys(&k.kb); } } }
         }
-        Cmd::KbdLayer(f) => { if let Some(s) = app.settings.as_mut() { s.kbd_fn = f; } }
+        Cmd::KbdLayer(f) => { stop_kbd_capture(app); if let Some(s) = app.settings.as_mut() { s.kbd_fn = f; } }
         Cmd::KbdKey(slot) => {
             let view = app.settings.as_ref().map(|s| s.kbd_view).unwrap_or(0);
             if view == 0 {
@@ -2117,9 +2140,9 @@ fn run_kbd(app: &mut App, cmd: Cmd) {
                 let fill = k.light.map(|l| l.color).unwrap_or(0xF1F3F6);
                 app.cfg.keyboard_mut(&k.kb.key, fill).colors[slot as usize] = brush;
                 app.cfg.save();
-            } else if let Some(s) = app.settings.as_mut() {
-                s.kbd_slot = if s.kbd_slot == Some(slot) { None } else { Some(slot) };
-                s.kbd_capture = false;
+            } else {
+                stop_kbd_capture(app);
+                if let Some(s) = app.settings.as_mut() { s.kbd_slot = if s.kbd_slot == Some(slot) { None } else { Some(slot) }; }
             }
         }
         Cmd::KbdBrush(c) => { if let Some(s) = app.settings.as_mut() { s.kbd_brush = c; } }
@@ -2141,11 +2164,10 @@ fn run_kbd(app: &mut App, cmd: Cmd) {
         Cmd::KbdLoadKeys(_) => { if let Some(k) = &live { app.mice.load_keys(&k.kb); } }
         Cmd::KbdSaveKeys(_) => {
             let Some(k) = &live else { return };
-            let pending = app.settings.as_ref().map(|s| s.kbd_pending.clone()).unwrap_or_default();
-            let base = pending.iter().any(|(f, _)| !*f).then(|| k.base.clone()).flatten();
-            let fnl = pending.iter().any(|(f, _)| *f).then(|| k.fnl.clone()).flatten();
+            // Marks stay until the worker confirms each layer.
+            let base = k.pending.iter().any(|(f, _)| !*f).then(|| k.base.clone()).flatten();
+            let fnl = k.pending.iter().any(|(f, _)| *f).then(|| k.fnl.clone()).flatten();
             app.mice.save_keys(&k.kb, base, fnl);
-            if let Some(s) = app.settings.as_mut() { s.kbd_pending.clear(); }
         }
         Cmd::KbdRecord => {
             let on = !app.settings.as_ref().map(|s| s.kbd_capture).unwrap_or(false);

@@ -47,22 +47,28 @@ pub struct KbdLive {
     pub orig_fn: Option<Vec<glance_mouse::akko::KeyCode>>,
     /// A long operation in progress ("Reading keys…").
     pub busy: Option<String>,
+    /// (Fn layer, slot) changed in `base` / `fnl` and not yet confirmed written.
+    pub pending: Vec<(bool, u8)>,
 }
 
 impl KbdLive {
     pub fn new(kb: glance_mouse::akko::Keyboard, light: Result<glance_mouse::akko::Light, String>) -> KbdLive {
-        KbdLive { kb, light: light.as_ref().ok().copied(), error: light.err(), profile: None, base: None, fnl: None, orig_base: None, orig_fn: None, busy: None }
+        KbdLive { kb, light: light.as_ref().ok().copied(), error: light.err(), profile: None, base: None, fnl: None, orig_base: None, orig_fn: None, busy: None, pending: Vec::new() }
     }
 }
 
 /// Key-map layer as saved before Glance's first change (kept in %APPDATA%\Glance\akko-backup).
-fn layer_backup(kb: &glance_mouse::akko::Keyboard, profile: u8, fn_layer: bool, now: &[glance_mouse::akko::KeyCode]) -> Vec<glance_mouse::akko::KeyCode> {
+/// Err when no backup could be kept on disk: the layer is then not written (the original would be
+/// lost). Keyboards have no serial number, so the backup is per model and profile.
+fn layer_backup(kb: &glance_mouse::akko::Keyboard, profile: u8, fn_layer: bool, now: &[glance_mouse::akko::KeyCode]) -> Result<Vec<glance_mouse::akko::KeyCode>, String> {
     let dir = crate::config::Config::dir().join("akko-backup");
     let file = dir.join(format!("{}-p{}-{}.bin", kb.key.replace(':', "_"), profile, if fn_layer { "fn" } else { "base" }));
-    if let Ok(b) = std::fs::read(&file) { if b.len() == 512 { return b.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect(); } }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&file, now.iter().flatten().copied().collect::<Vec<u8>>());
-    now.to_vec()
+    if let Ok(b) = std::fs::read(&file) { if b.len() == 512 { return Ok(b.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()); } }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("backup folder: {e}"))?;
+    let bytes: Vec<u8> = now.iter().flatten().copied().collect();
+    std::fs::write(&file, &bytes).map_err(|e| format!("backup: {e}"))?;
+    if std::fs::read(&file).ok().as_deref() != Some(&bytes[..]) { return Err("backup did not read back".into()); }
+    Ok(now.to_vec())
 }
 
 enum Cmd {
@@ -262,9 +268,11 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
                     k.busy = None;
                     match r {
                         Ok((p, b, f)) => {
-                            k.orig_base = Some(layer_backup(&kb, p, false, &b));
-                            k.orig_fn = Some(layer_backup(&kb, p, true, &f));
-                            k.profile = Some(p); k.base = Some(b); k.fnl = Some(f); k.error = None;
+                            let (ob, of) = (layer_backup(&kb, p, false, &b), layer_backup(&kb, p, true, &f));
+                            k.error = ob.as_ref().err().or(of.as_ref().err()).map(|e| format!("{e}; keys will not be written"));
+                            k.orig_base = ob.ok();
+                            k.orig_fn = of.ok();
+                            k.profile = Some(p); k.base = Some(b); k.fnl = Some(f); k.pending.clear();
                         }
                         Err(e) => { crate::log(&format!("keyboard {}: key map not read: {e}", kb.name)); k.error = Some(e); }
                     }
@@ -273,15 +281,26 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
                 post(main);
             }
             Some(Cmd::KbdSave { kb, base, fnl }) => {
-                let p = state.lock().unwrap().keyboards.iter().find(|k| k.kb == kb).and_then(|k| k.profile).unwrap_or(0);
+                let (p, have_ob, have_of) = state.lock().unwrap().keyboards.iter().find(|k| k.kb == kb).map(|k| (k.profile, k.orig_base.is_some(), k.orig_fn.is_some())).unwrap_or((None, false, false));
+                let mut done = (false, false);
                 let r = locked(|| -> Result<(), String> {
-                    if let Some(b) = &base { glance_mouse::akko::write_layer(&kb, p, false, b)?; }
-                    if let Some(f) = &fnl { glance_mouse::akko::write_layer(&kb, p, true, f)?; }
+                    let p = p.ok_or("read the keys first")?;
+                    if (base.is_some() && !have_ob) || (fnl.is_some() && !have_of) { return Err("no backup of the original keys, nothing written".into()); }
+                    // The layers were read from profile p: write only while the keyboard still uses it.
+                    let now = glance_mouse::akko::profile(&kb)?;
+                    if now != p { return Err(format!("the keyboard switched to profile {}; read the keys again", now + 1)); }
+                    if let Some(b) = &base { glance_mouse::akko::write_layer(&kb, p, false, b)?; done.0 = true; }
+                    if let Some(f) = &fnl { glance_mouse::akko::write_layer(&kb, p, true, f)?; done.1 = true; }
                     Ok(())
                 });
                 if let Err(e) = &r { crate::log(&format!("keyboard {}: keys not saved: {e}", kb.name)); }
                 let mut st = state.lock().unwrap();
-                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) { k.busy = None; k.error = r.err(); }
+                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) {
+                    // Only layers written and read back lose their "changed" marks.
+                    k.pending.retain(|(f, _)| if *f { !done.1 } else { !done.0 });
+                    k.busy = None;
+                    k.error = r.err();
+                }
                 drop(st);
                 post(main);
             }
@@ -398,7 +417,7 @@ fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String
     // A key map already read (and maybe being edited) survives a rescan of the same keyboard.
     for k in &mut kbs {
         if let Some(o) = st.keyboards.iter().find(|o| o.kb == k.kb) {
-            k.profile = o.profile; k.base = o.base.clone(); k.fnl = o.fnl.clone(); k.orig_base = o.orig_base.clone(); k.orig_fn = o.orig_fn.clone(); k.busy = o.busy.clone();
+            k.profile = o.profile; k.base = o.base.clone(); k.fnl = o.fnl.clone(); k.orig_base = o.orig_base.clone(); k.orig_fn = o.orig_fn.clone(); k.busy = o.busy.clone(); k.pending = o.pending.clone();
         }
     }
     for k in &kbs { if !st.keyboards.iter().any(|o| o.kb.key == k.kb.key) { crate::log(&format!("keyboard found: {} [{}] firmware {}", k.kb.name, k.kb.key, k.kb.firmware)); } }
