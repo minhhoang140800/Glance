@@ -1901,7 +1901,7 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
             let next = (p.dpi.last().copied().unwrap_or(800) * 2).min(max);
             p.dpi.push(next);
         }
-        Cmd::MouseDpiRemove => { if p.dpi.len() > 1 { p.dpi.pop(); } }
+        Cmd::MouseDpiRemove => { if p.dpi.len() > 1 { p.dpi.pop(); p.colors.truncate(p.dpi.len()); } }
         Cmd::MouseRate(r) => p.rate = r,
         Cmd::MouseOpt(id, v) => { p.options.insert(id, v); }
         Cmd::MouseColor(i) => {

@@ -353,7 +353,9 @@ fn sensor(raw: &[u8; 6]) -> Result<u32, String> {
     let enabled = pair_value(&raw[..2])?;
     let delay = pair_value(&raw[2..4])?;
     let mode = pair_value(&raw[4..6])?;
-    if enabled > 1 || delay != 6 || mode > 3 {
+    // The delay byte is 6 from the factory; ATK HUB may store others (120 seen): kept as it is.
+    let _ = delay;
+    if enabled > 1 || mode > 3 {
         return Err("Unrecognized ATK sensor-mode row".into());
     }
     Ok(u32::from(mode))

@@ -125,7 +125,10 @@ pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
     for (name, b) in [("middle", &p.middle), ("back", &p.back), ("forward", &p.forward)] {
         if !b.keys.trim().is_empty() { if let Some(k) = dpi_direct(b) { button_keys.insert(name.to_string(), k); } }
     }
-    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, dpi_button, button_keys, ..Default::default() }
+    // One colour per DPI stage: colours left over from a removed stage would make the mouse refuse it.
+    let mut colors = p.colors.clone();
+    colors.truncate(p.dpi.len());
+    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors, options: p.options.clone(), std_buttons: true, dpi_button, button_keys, ..Default::default() }
 }
 
 /// The DPI button sends this key when its binding needs Glance (sequence, repeat, text...); the
