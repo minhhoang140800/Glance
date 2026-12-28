@@ -94,6 +94,39 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// Top-level steps of a binding as written ("Enter", "100ms", "\"a, b\""), for the step editor.
+pub fn split(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => { quoted = !quoted; cur.push(c); }
+            ',' if !quoted => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+/// Name of a virtual key in binding syntax (inverse of the parser), None for keys it cannot write.
+pub fn vk_text(vk: u16) -> Option<String> {
+    Some(match vk {
+        0x41..=0x5A | 0x30..=0x39 => char::from_u32(vk as u32)?.to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x0D => "Enter".into(), 0x1B => "Esc".into(), 0x09 => "Tab".into(), 0x20 => "Space".into(), 0x08 => "Backspace".into(),
+        0x2E => "Delete".into(), 0x2D => "Insert".into(), 0x24 => "Home".into(), 0x23 => "End".into(), 0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(), 0x26 => "Up".into(), 0x28 => "Down".into(), 0x25 => "Left".into(), 0x27 => "Right".into(),
+        0x2C => "PrintScreen".into(), 0x13 => "Pause".into(), 0x14 => "CapsLock".into(), 0x5D => "Menu".into(),
+        0xBD => "-".into(), 0xBB => "=".into(), 0xDB => "[".into(), 0xDD => "]".into(), 0xDC => "\\".into(), 0xBA => ";".into(),
+        0xDE => "'".into(), 0xBE => ".".into(), 0xBF => "/".into(), 0xC0 => "`".into(), 0xBC => "Comma".into(),
+        0xAF => "VolumeUp".into(), 0xAE => "VolumeDown".into(), 0xAD => "Mute".into(), 0xB3 => "PlayPause".into(), 0xB0 => "Next".into(), 0xB1 => "Prev".into(),
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------- playing
 
 fn extended(vk: u16) -> bool { matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0xA3 | 0xA5 | 0x90 | 0x2C | 0xAD..=0xB3) }
@@ -285,5 +318,7 @@ mod tests {
         assert_eq!(parse("Ctrl+Shift+F13").unwrap(), vec![Step::Combo { mods: vec![0x11, 0x10], key: 0x7C }]);
         assert!(parse("Ctrl+Nope").is_err());
         assert!(parse("  ").is_err());
+        assert_eq!(split("Enter, 50ms, \"a, b\", P"), vec!["Enter", "50ms", "\"a, b\"", "P"]);
+        for vk in [0x41u16, 0x7C, 0x2C, 0x0D, 0xBC, 0xDC, 0xAF] { let t = vk_text(vk).unwrap(); assert_eq!(parse(&t).unwrap(), vec![Step::Combo { mods: vec![], key: vk }], "{t}"); }
     }
 }

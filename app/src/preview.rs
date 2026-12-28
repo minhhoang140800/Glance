@@ -102,13 +102,14 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         g.dpi = vec![400, 800];
         cfg.mice.push(MouseCfg { key: m.key.clone(), name: m.name.clone(), imported: true, dpi_imported: true, profiles: vec![p, g.clone(), g.clone(), g] });
     }
+    cfg.devices.push(crate::config::DeviceCfg { key: "g304".into(), name: "Logitech G304 Lightspeed Wireless Gaming Mouse".into(), kind: "mouse".into(), tray: true, ..Default::default() });
     let st = crate::mouse::State {
         mice: mice.into_iter().map(|m| crate::mouse::Live { mouse: m, active: 0, status: glance_mouse::Status { battery: Some(90), charging: Some(false), profile: Some(0) }, error: None }).collect(),
         scanned: true,
         imports: Vec::new(),
     };
     for (name, sel, tab) in [("mouse-g304", 0, 0), ("mouse-vxe", 1, 1)] {
-        render(&dir.join(format!("{name}.png")), 584.0, 980.0, |c| { crate::settings::preview_mouse(c, &cfg, &st, sel, tab); })?;
+        render(&dir.join(format!("{name}.png")), 584.0, 1260.0, |c| { crate::settings::preview_mouse(c, &cfg, &st, sel, tab); })?;
     }
     Ok(())
 }
