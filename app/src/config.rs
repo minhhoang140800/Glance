@@ -122,12 +122,12 @@ pub fn vk_name(vk: u32) -> String {
 
 /// Mouse buttons Glance can rebind in software (they reach Windows as these buttons).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MButton { Middle, Back, Forward }
+pub enum MButton { Middle, Back, Forward, Dpi }
 
 impl MButton {
-    pub const ALL: [MButton; 3] = [MButton::Middle, MButton::Back, MButton::Forward];
+    pub const ALL: [MButton; 4] = [MButton::Middle, MButton::Back, MButton::Forward, MButton::Dpi];
     pub fn label(self) -> &'static str {
-        match self { MButton::Middle => "Middle button", MButton::Back => "Back button", MButton::Forward => "Forward button" }
+        match self { MButton::Middle => "Middle button", MButton::Back => "Back button", MButton::Forward => "Forward button", MButton::Dpi => "DPI button" }
     }
 }
 
@@ -161,17 +161,19 @@ pub struct MouseProfile {
     pub middle: ButtonBind,
     pub back: ButtonBind,
     pub forward: ButtonBind,
+    /// Logitech G DPI button (empty = cycle DPI stages).
+    pub dpi_button: ButtonBind,
 }
 
 impl Default for MouseProfile {
     fn default() -> Self {
-        MouseProfile { name: String::new(), dpi: vec![800, 1600], stage: 0, rate: 1000, colors: Vec::new(), options: Default::default(), apps: Vec::new(), middle: Default::default(), back: Default::default(), forward: Default::default() }
+        MouseProfile { name: String::new(), dpi: vec![800, 1600], stage: 0, rate: 1000, colors: Vec::new(), options: Default::default(), apps: Vec::new(), middle: Default::default(), back: Default::default(), forward: Default::default(), dpi_button: Default::default() }
     }
 }
 
 impl MouseProfile {
-    pub fn bind(&self, b: MButton) -> &ButtonBind { match b { MButton::Middle => &self.middle, MButton::Back => &self.back, MButton::Forward => &self.forward } }
-    pub fn bind_mut(&mut self, b: MButton) -> &mut ButtonBind { match b { MButton::Middle => &mut self.middle, MButton::Back => &mut self.back, MButton::Forward => &mut self.forward } }
+    pub fn bind(&self, b: MButton) -> &ButtonBind { match b { MButton::Middle => &self.middle, MButton::Back => &self.back, MButton::Forward => &self.forward, MButton::Dpi => &self.dpi_button } }
+    pub fn bind_mut(&mut self, b: MButton) -> &mut ButtonBind { match b { MButton::Middle => &mut self.middle, MButton::Back => &mut self.back, MButton::Forward => &mut self.forward, MButton::Dpi => &mut self.dpi_button } }
 }
 
 pub const MOUSE_PROFILES: usize = 4;
@@ -184,6 +186,8 @@ pub struct MouseCfg {
     pub name: String,
     /// Settings were read from the mouse once (first time it was seen).
     pub imported: bool,
+    /// The DPI-button key stored in the mouse was read once (configs from 0.1.24 lacked it).
+    pub dpi_imported: bool,
     pub profiles: Vec<MouseProfile>,
 }
 
@@ -317,7 +321,7 @@ impl Config {
                 if p.stage as usize >= p.dpi.len() { p.stage = 0; }
                 for a in &mut p.apps { *a = a.trim().to_lowercase(); }
                 p.apps.retain(|a| !a.is_empty());
-                for b in [&mut p.middle, &mut p.back, &mut p.forward] { b.interval_ms = b.interval_ms.clamp(10, 1000); }
+                for b in [&mut p.middle, &mut p.back, &mut p.forward, &mut p.dpi_button] { b.interval_ms = b.interval_ms.clamp(10, 1000); }
             }
         }
     }

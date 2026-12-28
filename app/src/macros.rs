@@ -154,17 +154,18 @@ fn post_capture() {
 
 struct Bound { steps: Vec<Step>, repeat: bool, interval: u32 }
 
-static BINDS: RwLock<[Option<Arc<Bound>>; 3]> = RwLock::new([None, None, None]);
+static BINDS: RwLock<[Option<Arc<Bound>>; 4]> = RwLock::new([None, None, None, None]);
 /// Buttons whose press we swallowed: their release must be swallowed too.
-static HELD: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static HELD: [AtomicBool; 4] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 static EVENTS: OnceLock<Mutex<Sender<(usize, bool)>>> = OnceLock::new();
 static HOOK_THREAD: OnceLock<u32> = OnceLock::new();
 
-fn slot(b: MButton) -> usize { match b { MButton::Middle => 0, MButton::Back => 1, MButton::Forward => 2 } }
+fn slot(b: MButton) -> usize { match b { MButton::Middle => 0, MButton::Back => 1, MButton::Forward => 2, MButton::Dpi => 3 } }
 
 /// Bindings of the active profile (None = the button keeps its normal action). Starts the hook the
 /// first time anything is bound.
-pub fn set(main: HWND, binds: [(MButton, Option<ButtonBind>); 3]) {
+/// The DPI button of a Logitech G mouse reaches Glance as F13 (written into the mouse).
+pub fn set(main: HWND, binds: [(MButton, Option<ButtonBind>); 4]) {
     MAIN.store(main.0 as isize, Ordering::Relaxed);
     let mut any = false;
     let mut w = BINDS.write().unwrap();
@@ -189,6 +190,7 @@ fn start() {
             let _ = idtx.send(GetCurrentThreadId());
             let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), Some(crate::win::hinstance()), 0);
             if let Err(e) = &hook { crate::log(&format!("mouse hook failed: {e}")); return; }
+            if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), Some(crate::win::hinstance()), 0) { crate::log(&format!("F13 hook failed: {e}")); }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
         });
@@ -222,10 +224,26 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        if k.vkCode == 0x7C && (k.flags.0 & LLKHF_INJECTED.0) == 0 && BINDS.read().map(|b| b[3].is_some()).unwrap_or(false) {
+            let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // Auto-repeat of a held key: only the first press counts.
+            if !(down && HELD[3].load(Ordering::Relaxed)) {
+                HELD[3].store(down, Ordering::Relaxed);
+                if let Some(tx) = EVENTS.get() { let _ = tx.lock().map(|t| t.send((3, down))); }
+            }
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
 fn player(rx: std::sync::mpsc::Receiver<(usize, bool)>) {
     // Per button: stop flag of the running repeat / held combo to release.
-    let mut stops: [Option<Arc<AtomicBool>>; 3] = [None, None, None];
-    let mut held: [Option<(Vec<u16>, u16)>; 3] = [None, None, None];
+    let mut stops: [Option<Arc<AtomicBool>>; 4] = [None, None, None, None];
+    let mut held: [Option<(Vec<u16>, u16)>; 4] = [None, None, None, None];
     while let Ok((s, down)) = rx.recv() {
         if !down {
             if let Some(f) = stops[s].take() { f.store(true, Ordering::Relaxed); }

@@ -20,10 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const PAGE_GENERAL: usize = 0;
 pub const PAGE_PANEL: usize = 1;
 pub const PAGE_DEVICES: usize = 2;
-pub const PAGE_MOUSE: usize = 3;
-pub const PAGE_ACTIONS: usize = 4;
-pub const PAGE_ABOUT: usize = 5;
-const PAGES: [&str; 6] = ["General", "Panel & bar", "Devices", "Mouse", "Actions", "About & updates"];
+/// Mouse settings sit on the Devices page, below the battery list.
+pub const PAGE_MOUSE: usize = PAGE_DEVICES;
+pub const PAGE_ACTIONS: usize = 3;
+pub const PAGE_ABOUT: usize = 4;
+const PAGES: [&str; 5] = ["General", "Panel & bar", "Devices", "Actions", "About & updates"];
 /// Stage LED colours offered when a mouse has them (click a stage dot to cycle).
 const STAGE_COLORS: [u32; 8] = [0xE5484D, 0xF5A524, 0xF7D154, 0x46A758, 0x3E8EED, 0x8E4EC6, 0x72DDB5, 0xF1F3F6];
 const PEN_COLORS: [(u32, &str); 6] = [(0xE5484D, "Red"), (0xF5A524, "Orange"), (0xF7D154, "Yellow"), (0x46A758, "Green"), (0x3E8EED, "Blue"), (0x111111, "Black")];
@@ -116,7 +117,7 @@ pub struct Settings {
     /// Row cards drawn last frame: (list, index, rect) for drag-to-reorder.
     rows: Vec<(u8, usize, R)>,
     row_drag: Option<RowDrag>,
-    message: Option<(String, bool)>,
+    pub message: Option<(String, bool)>,
     editor: Option<Editor>,
     rename: Option<Rename>,
     autostart: Option<bool>,
@@ -564,8 +565,7 @@ fn paint(app: &mut App) {
                         y += 58.0;
                     }
                 }
-            }
-            PAGE_MOUSE => {
+                y += 18.0;
                 y = paint_mouse(&mut x, &cfg, &mice, &last_app, MouseView { sel: mouse_sel, tab: mouse_tab, field: field_open }, cx, cw, y, &mut rename_rect);
             }
             PAGE_ACTIONS => {
@@ -956,7 +956,7 @@ fn run(app: &mut App, cmd: Cmd) {
             }
         }
         Cmd::NewDevices => app.cfg.show_new_devices = !app.cfg.show_new_devices,
-        Cmd::Rescan => { app.shared.refresh_battery(); message = Some(("Scanning…".into(), false)); changed = false; }
+        Cmd::Rescan => { app.shared.refresh_battery(); app.mice.rescan(); message = Some(("Scanning…".into(), false)); changed = false; }
         Cmd::ActMove(i, up) => swap(&mut app.cfg.actions, i, up),
         Cmd::ActRemove(i) => { if i < app.cfg.actions.len() { app.cfg.actions.remove(i); } }
         Cmd::ActEdit(i) => {
@@ -1134,6 +1134,7 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
     }
     let sel = v.sel.min(cfg.mice.len() - 1);
     let mc = &cfg.mice[sel];
+    let dpi_btn = mc.key.starts_with("logi:");
     let live = st.mice.iter().find(|l| l.mouse.key == mc.key);
     // Mouse picker (only when more than one is known).
     if cfg.mice.len() > 1 {
@@ -1206,7 +1207,7 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
     y += 4.0; x.divider(cx, y, cw); y += 8.0;
     let Some(caps) = caps else {
         x.c.text("Connect the mouse to change its settings", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
-        return y + ROW + 8.0 + buttons_section(x, p, v, cx, cw, y + ROW + 8.0, field_rect) - (y + ROW + 8.0);
+        return y + ROW + 8.0 + buttons_section(x, p, v, dpi_btn, cx, cw, y + ROW + 8.0, field_rect) - (y + ROW + 8.0);
     };
     // DPI stages: dot = default stage (and its LED colour), box = value (click to type).
     x.label(cx, y, 80.0, "DPI", "");
@@ -1289,12 +1290,14 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
         y += ROW;
     }
     y += 4.0; x.divider(cx, y, cw); y += 8.0;
-    buttons_section(x, p, v, cx, cw, y, field_rect)
+    buttons_section(x, p, v, dpi_btn, cx, cw, y, field_rect)
 }
 
 /// Middle / back / forward bindings of the profile; returns the y below them.
-fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, v: MouseView, dpi_btn: bool, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
     for b in MButton::ALL {
+        if b == MButton::Dpi && !dpi_btn { continue; }
         let bind = p.bind(b);
         x.label(cx, y, 150.0, b.label(), "");
         let repeat_w = if bind.repeat { 200.0 } else { 96.0 };
@@ -1307,7 +1310,7 @@ fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, v: MouseView, c
             let id = x.id(Cmd::MouseKeysEdit(b));
             x.c.fill(fr, 6.0, if x.hot(id) { CARD_HOVER } else { CARD });
             let empty = bind.keys.trim().is_empty();
-            x.c.text(if empty { "Default" } else { &bind.keys }, R::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Label, if empty { MUTED } else { TEXT }, Align::Left);
+            x.c.text(if empty { if b == MButton::Dpi { "Cycle DPI" } else { "Default" } } else { &bind.keys }, R::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Label, if empty { MUTED } else { TEXT }, Align::Left);
             x.hits.push(Hit { id, r: fr, tip: "Ctrl+C · Enter, P · 100ms · \"text\" · Click · Capture".into(), focusable: true });
         }
         let rx = cx + cw - repeat_w;

@@ -79,6 +79,10 @@ pub struct Settings {
     /// Write: make middle / back / forward plain mouse buttons in the mouse's memory, so the app's
     /// own bindings (which need the plain buttons) take effect.
     pub std_buttons: bool,
+    /// Logitech G: what the DPI button behind the wheel sends, stored in the mouse. None = cycle the
+    /// DPI stages (factory), Some((modifiers, HID usage)) = that key (bit 0 Ctrl, 1 Shift, 2 Alt,
+    /// 3 Win). Read back the same way.
+    pub dpi_button: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

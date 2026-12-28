@@ -48,7 +48,37 @@ pub struct Mice {
 
 pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
     // Glance plays the button bindings itself, so the mouse sends plain buttons.
-    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, ..Default::default() }
+    let dpi_button = if p.dpi_button.keys.trim().is_empty() { None } else { Some(dpi_direct(&p.dpi_button).unwrap_or((0, F13_USAGE))) };
+    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, dpi_button, ..Default::default() }
+}
+
+/// The DPI button sends this key when its binding needs Glance (sequence, repeat, text...); the
+/// keyboard hook turns it into the macro.
+pub const F13_USAGE: u8 = 0x68;
+
+fn vk_usage(vk: u16) -> Option<u8> {
+    Some(match vk {
+        0x41..=0x5A => (vk - 0x41 + 0x04) as u8,
+        0x31..=0x39 => (vk - 0x31 + 0x1E) as u8,
+        0x30 => 0x27,
+        0x70..=0x7B => (vk - 0x70 + 0x3A) as u8,
+        0x7C..=0x87 => (vk - 0x7C + 0x68) as u8,
+        0x0D => 0x28, 0x1B => 0x29, 0x08 => 0x2A, 0x09 => 0x2B, 0x20 => 0x2C, 0x2C => 0x46, 0x2D => 0x49, 0x24 => 0x4A,
+        0x21 => 0x4B, 0x2E => 0x4C, 0x23 => 0x4D, 0x22 => 0x4E, 0x27 => 0x4F, 0x25 => 0x50, 0x28 => 0x51, 0x26 => 0x52,
+        _ => return None,
+    })
+}
+
+/// A DPI-button binding the mouse can send by itself (one key combo, no repeat): (modifiers, usage).
+pub fn dpi_direct(b: &crate::config::ButtonBind) -> Option<(u8, u8)> {
+    if b.repeat { return None; }
+    let steps = crate::macros::parse(&b.keys).ok()?;
+    let [crate::macros::Step::Combo { mods, key }] = steps.as_slice() else { return None };
+    let mut m = 0u8;
+    for v in mods {
+        m |= match v { 0x11 | 0xA2 | 0xA3 => 0x01, 0x10 | 0xA0 | 0xA1 => 0x02, 0x12 | 0xA4 | 0xA5 => 0x04, 0x5B | 0x5C => 0x08, _ => return None };
+    }
+    Some((m, vk_usage(*key)?))
 }
 
 pub fn from_settings(s: &glance_mouse::Settings, into: &mut MouseProfile) {
@@ -58,7 +88,7 @@ pub fn from_settings(s: &glance_mouse::Settings, into: &mut MouseProfile) {
     into.colors = s.colors.clone();
     into.options = s.options.clone();
     for b in crate::config::MButton::ALL {
-        let k = match b { crate::config::MButton::Middle => "middle", crate::config::MButton::Back => "back", crate::config::MButton::Forward => "forward" };
+        let k = match b { crate::config::MButton::Middle => "middle", crate::config::MButton::Back => "back", crate::config::MButton::Forward => "forward", crate::config::MButton::Dpi => "dpi" };
         if let Some(t) = s.binds.get(k) { into.bind_mut(b).keys = t.clone(); }
     }
 }
@@ -154,12 +184,27 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
     let mut last_check = Instant::now();
     let mut last_scan = Instant::now();
     let mut online: std::collections::HashMap<String, bool> = Default::default();
+    // Commands for other mice that arrived while a burst was being merged.
+    let mut pending: Vec<Cmd> = Vec::new();
     loop {
-        let cmd = match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(c) => Some(c),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+        let mut cmd = if !pending.is_empty() { Some(pending.remove(0)) } else {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         };
+        // Clicks in Settings come faster than a mouse takes a profile: only the newest one per mouse
+        // is sent (an edit anywhere in the burst still stores it).
+        if let Some(Cmd::Apply { .. }) = &cmd {
+            while let Ok(next) = rx.try_recv() {
+                match (&mut cmd, next) {
+                    (Some(Cmd::Apply { key, profile, s, store }), Cmd::Apply { key: k2, profile: p2, s: s2, store: st2 }) if *key == k2 => { *profile = p2; *s = s2; *store |= st2; }
+                    (_, Cmd::Scan) => { scan(&state, &mut wanted, main); }
+                    (_, other) => { pending.push(other); }
+                }
+            }
+        }
         match cmd {
             Some(Cmd::Scan) => { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
             Some(Cmd::Apply { key, profile, s, store }) => {
@@ -289,9 +334,18 @@ pub fn take_imports(state: &Arc<Mutex<State>>, cfg: &mut crate::config::Config) 
     for (key, name, slots) in imports {
         if let Some(m) = cfg.mice.iter_mut().find(|m| m.key == key) {
             if m.name != name { m.name = name.clone(); changed = true; }
-            if m.imported { continue; }
+            if m.imported {
+                if !m.dpi_imported {
+                    m.dpi_imported = true;
+                    if let Some(t) = slots.first().and_then(|s| s.binds.get("dpi")) {
+                        for p in &mut m.profiles { if p.dpi_button.keys.trim().is_empty() { p.dpi_button.keys = t.clone(); } }
+                    }
+                    changed = true;
+                }
+                continue;
+            }
         }
-        let mut mc = MouseCfg { key: key.clone(), name, imported: true, profiles: Vec::new() };
+        let mut mc = MouseCfg { key: key.clone(), name, imported: true, dpi_imported: true, profiles: Vec::new() };
         for i in 0..crate::config::MOUSE_PROFILES {
             let mut p = MouseProfile::default();
             if let Some(s) = slots.get(i).or(slots.first()) { from_settings(s, &mut p); }
@@ -303,4 +357,26 @@ pub fn take_imports(state: &Arc<Mutex<State>>, cfg: &mut crate::config::Config) 
     }
     if changed { cfg.normalize(); }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ButtonBind;
+
+    fn b(k: &str, repeat: bool) -> ButtonBind { ButtonBind { keys: k.into(), repeat, interval_ms: 30 } }
+
+    #[test]
+    fn dpi_button_keys() {
+        assert_eq!(dpi_direct(&b("PrintScreen", false)), Some((0, 0x46)));
+        assert_eq!(dpi_direct(&b("Ctrl+Shift+S", false)), Some((0x03, 0x16)));
+        assert_eq!(dpi_direct(&b("F13", false)), Some((0, 0x68)));
+        assert_eq!(dpi_direct(&b("Enter, P", false)), None);
+        assert_eq!(dpi_direct(&b("Ctrl+C", true)), None);
+        let mut p = crate::config::MouseProfile::default();
+        p.dpi_button = b("Enter, P", false);
+        assert_eq!(to_settings(&p).dpi_button, Some((0, F13_USAGE)));
+        p.dpi_button = b("", false);
+        assert_eq!(to_settings(&p).dpi_button, None);
+    }
 }

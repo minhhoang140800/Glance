@@ -1350,7 +1350,10 @@ impl App {
     fn mouse_changed(&mut self) {
         if crate::mouse::take_imports(&self.mice.state, &mut self.cfg) { self.cfg.save(); }
         self.apply_mouse(None);
-        if let Some(s) = self.settings.as_ref() { if s.page == crate::settings::PAGE_MOUSE { win::invalidate(s.surface.hwnd); } }
+        if let Some(s) = self.settings.as_mut() {
+            if s.message.as_ref().map(|m| m.0 == "Scanning…").unwrap_or(false) { s.message = None; }
+            if s.page == crate::settings::PAGE_MOUSE { win::invalidate(s.surface.hwnd); }
+        }
     }
 
     /// Sends each mouse the profile it should use now and arms that profile's button macros.
@@ -1364,7 +1367,9 @@ impl App {
         let p = self.mice.bindings(&self.cfg);
         let pick = |b: crate::config::MButton| p.as_ref().map(|p| p.bind(b).clone()).filter(|x| !x.keys.trim().is_empty());
         use crate::config::MButton::*;
-        crate::macros::set(self.main, [(Middle, pick(Middle)), (Back, pick(Back)), (Forward, pick(Forward))]);
+        // A DPI-button key the mouse sends by itself needs no macro.
+        let dpi = pick(Dpi).filter(|b| crate::mouse::dpi_direct(b).is_none());
+        crate::macros::set(self.main, [(Middle, pick(Middle)), (Back, pick(Back)), (Forward, pick(Forward)), (Dpi, dpi)]);
     }
 
     fn toggle_panel_hotkey(&mut self) {

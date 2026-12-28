@@ -100,7 +100,7 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         let mut g = p.clone();
         g.apps = vec!["valorant.exe".into(), "cs2.exe".into()];
         g.dpi = vec![400, 800];
-        cfg.mice.push(MouseCfg { key: m.key.clone(), name: m.name.clone(), imported: true, profiles: vec![p, g.clone(), g.clone(), g] });
+        cfg.mice.push(MouseCfg { key: m.key.clone(), name: m.name.clone(), imported: true, dpi_imported: true, profiles: vec![p, g.clone(), g.clone(), g] });
     }
     let st = crate::mouse::State {
         mice: mice.into_iter().map(|m| crate::mouse::Live { mouse: m, active: 0, status: glance_mouse::Status { battery: Some(90), charging: Some(false), profile: Some(0) }, error: None }).collect(),
