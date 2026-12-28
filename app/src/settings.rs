@@ -1,7 +1,7 @@
 //! Settings window: drawn with the same Direct2D style as the panel. Pages: General, Panel & bar,
 //! Devices, Actions, About & updates. Text snippets are edited in two native EDIT controls.
 use crate::app::{with_app, App, UpdateState};
-use crate::config::{Action, Hotkey, MetricKind, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use crate::config::{Action, Hotkey, MButton, MetricKind, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use crate::gfx::*;
 use crate::ui::{Hit, Id, Surface};
 use crate::views;
@@ -20,9 +20,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const PAGE_GENERAL: usize = 0;
 pub const PAGE_PANEL: usize = 1;
 pub const PAGE_DEVICES: usize = 2;
-pub const PAGE_ACTIONS: usize = 3;
-pub const PAGE_ABOUT: usize = 4;
-const PAGES: [&str; 5] = ["General", "Panel & bar", "Devices", "Actions", "About & updates"];
+pub const PAGE_MOUSE: usize = 3;
+pub const PAGE_ACTIONS: usize = 4;
+pub const PAGE_ABOUT: usize = 5;
+const PAGES: [&str; 6] = ["General", "Panel & bar", "Devices", "Mouse", "Actions", "About & updates"];
+/// Stage LED colours offered when a mouse has them (click a stage dot to cycle).
+const STAGE_COLORS: [u32; 8] = [0xE5484D, 0xF5A524, 0xF7D154, 0x46A758, 0x3E8EED, 0x8E4EC6, 0x72DDB5, 0xF1F3F6];
 const PEN_COLORS: [(u32, &str); 6] = [(0xE5484D, "Red"), (0xF5A524, "Orange"), (0xF7D154, "Yellow"), (0x46A758, "Green"), (0x3E8EED, "Blue"), (0x111111, "Black")];
 
 const W: f32 = 760.0;
@@ -76,12 +79,32 @@ enum Cmd {
     InstallUpdate,
     AutoUpdate,
     OpenLogs,
+    MouseSel(usize),
+    MouseTab(usize),
+    MouseStage(usize),
+    MouseDpiEdit(usize),
+    MouseDpiAdd,
+    MouseDpiRemove,
+    MouseRate(u16),
+    MouseOpt(String, u32),
+    MouseColor(usize),
+    MouseKeysEdit(MButton),
+    MouseRepeat(MButton),
+    MouseInterval(MButton, i32),
+    MouseAppAdd,
+    MouseAppQuick(String),
+    MouseAppRemove(usize),
+    MouseRescan,
 }
+
+/// What the one-line field is editing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Field { Device, Dpi(usize), Keys(MButton) }
 
 struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
 
 /// One-line field over a device name in Settings › Devices.
-struct Rename { index: usize, edit: HWND, font: HFONT, placed: bool }
+struct Rename { index: usize, edit: HWND, font: HFONT, placed: bool, field: Field }
 
 pub struct Settings {
     pub surface: Surface,
@@ -97,6 +120,9 @@ pub struct Settings {
     editor: Option<Editor>,
     rename: Option<Rename>,
     autostart: Option<bool>,
+    /// Settings › Mouse: index into cfg.mice and the profile tab shown.
+    pub mouse_sel: usize,
+    pub mouse_tab: usize,
 }
 
 impl Settings {
@@ -108,7 +134,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled() }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: 0, mouse_tab: 0 }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -188,7 +214,9 @@ impl Settings {
         }
     }
 
-    fn open_rename(&mut self, index: usize, name: &str) {
+    fn open_rename(&mut self, index: usize, name: &str) { self.open_field(Field::Device, index, name); }
+
+    fn open_field(&mut self, field: Field, index: usize, name: &str) {
         self.close_rename();
         let hwnd = self.surface.hwnd;
         let s = win::dpi_of(hwnd) / 96.0;
@@ -204,7 +232,7 @@ impl Settings {
             let _ = SetFocus(Some(edit));
         }
         RENAME_HWND.with(|c| c.set(edit.0 as isize));
-        self.rename = Some(Rename { index, edit, font, placed: false });
+        self.rename = Some(Rename { index, edit, font, placed: false, field });
         win::invalidate(hwnd);
     }
 
@@ -366,7 +394,11 @@ fn paint(app: &mut App) {
     let message = st.message.clone();
     let autostart = st.autostart;
     let editor_open = st.editor.is_some();
-    let renaming = st.rename.as_ref().map(|r| r.index);
+    let renaming = st.rename.as_ref().filter(|r| r.field == Field::Device).map(|r| r.index);
+    let field_open = st.rename.as_ref().map(|r| r.field);
+    let (mouse_sel, mouse_tab) = (st.mouse_sel, st.mouse_tab);
+    let mice = app.mice.snapshot();
+    let last_app = app.mice.last_app.clone();
     let mut rename_rect = None;
     let drag = st.row_drag.filter(|d| d.active);
     let mut rows: Vec<(u8, usize, R)> = Vec::new();
@@ -532,6 +564,9 @@ fn paint(app: &mut App) {
                         y += 58.0;
                     }
                 }
+            }
+            PAGE_MOUSE => {
+                y = paint_mouse(&mut x, &cfg, &mice, &last_app, MouseView { sel: mouse_sel, tab: mouse_tab, field: field_open }, cx, cw, y, &mut rename_rect);
             }
             PAGE_ACTIONS => {
                 x.heading(cx, y, "Actions"); y += 44.0;
@@ -772,7 +807,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
                 return Some(LRESULT(0));
             }
             if msg == WM_KEYDOWN {
-                if vk == VK_ESCAPE.0 as u32 { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+                if vk == VK_ESCAPE.0 as u32 { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } app.apply_mouse(None); return Some(LRESULT(0)); }
                 if vk == VK_TAB.0 as u32 { let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0; st.surface.move_focus(back); win::invalidate(hwnd); }
                 if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
                     if let Id::S(n) = st.surface.focused() { if let Some(cmd) = st.cmds.get(n as usize).cloned() { run(app, cmd); } }
@@ -787,6 +822,7 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
             st.capturing_key = None;
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
             app.register_hotkeys();
+            app.apply_mouse(None);
             Some(LRESULT(0))
         }
         _ => None,
@@ -844,7 +880,7 @@ fn run(app: &mut App, cmd: Cmd) {
     let mut message: Option<(String, bool)> = None;
     let cmd_kind = if matches!(cmd, Cmd::ActMove(..) | Cmd::ActRemove(_) | Cmd::DevMove(..) | Cmd::DevForget(_) | Cmd::MetricMove(..)) { ListEdit::Yes } else { ListEdit::No };
     match cmd {
-        Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } changed = false; }
+        Cmd::Page(p) => { if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } app.apply_mouse(None); if p == PAGE_MOUSE { app.mice.rescan(); } changed = false; }
         Cmd::Autostart => {
             let cur = app.settings.as_ref().and_then(|s| s.autostart).unwrap_or(false);
             if crate::elevate::set_autostart(!cur) {
@@ -980,6 +1016,11 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::InstallUpdate => { app.install_update(); changed = false; }
         Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
+        c @ (Cmd::MouseSel(_) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
+            | Cmd::MouseKeysEdit(_) | Cmd::MouseRepeat(_) | Cmd::MouseInterval(..) | Cmd::MouseAppAdd | Cmd::MouseAppQuick(_) | Cmd::MouseAppRemove(_) | Cmd::MouseRescan) => {
+            run_mouse(app, c);
+            changed = false;
+        }
     }
     if matches!(cmd_kind, ListEdit::Yes) {
         if let Some(s) = app.settings.as_mut() { s.close_editor(); s.close_rename(); s.surface.focus = None; }
@@ -1018,8 +1059,13 @@ fn reorder(app: &mut App, d: RowDrag, to: usize) {
 fn finish_rename(app: &mut App, keep: bool) {
     let Some(s) = app.settings.as_mut() else { return };
     let Some(r) = s.rename.as_ref() else { return };
-    let (index, text) = (r.index, edit_text(r.edit).trim().to_string());
+    let (index, text, field) = (r.index, edit_text(r.edit).trim().to_string(), r.field);
     s.close_rename();
+    if field != Field::Device {
+        if keep { finish_mouse_field(app, field, &text); }
+        if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+        return;
+    }
     if keep {
         if let Some(d) = app.cfg.devices.get_mut(index) {
             d.label = if text.is_empty() || text == d.name { None } else { Some(text) };
@@ -1051,3 +1097,339 @@ fn set_print_screen_for_glance() -> bool {
 }
 
 pub fn _unused(_: MetricKind) {}
+
+// ---------------------------------------------------------------- Settings › Mouse
+
+#[derive(Clone, Copy)]
+struct MouseView { sel: usize, tab: usize, field: Option<Field> }
+
+fn rate_label(hz: u16) -> String { if hz >= 1000 { format!("{}K", hz / 1000) } else { hz.to_string() } }
+
+/// Segmented row of choices; returns the x after the last one.
+fn segments(x: &mut Ctx, right: f32, y: f32, items: &[(String, Cmd, bool)]) {
+    let w = items.iter().map(|(t, _, _)| 18.0 + t.chars().count() as f32 * 7.5).map(|w| w.max(46.0)).collect::<Vec<_>>();
+    let total: f32 = w.iter().sum::<f32>() + (items.len().saturating_sub(1)) as f32 * 6.0;
+    let mut px = right - total;
+    for ((t, cmd, on), w) in items.iter().zip(w) {
+        x.button(R::new(px, y + 9.0, w, 30.0), t, cmd.clone(), *on, "");
+        px += w + 6.0;
+    }
+}
+
+fn stepper(x: &mut Ctx, right: f32, y: f32, text: &str, minus: Cmd, plus: Cmd, can_minus: bool, can_plus: bool) {
+    let sx = right - 122.0;
+    x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, minus, "", can_minus);
+    x.c.text(text, R::new(sx + 28.0, y, 66.0, ROW), Font::Label, TEXT, Align::Center);
+    x.icon_button(R::new(sx + 94.0, y + 10.0, 28.0, 28.0), Icon::Up, plus, "", can_plus);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::State, last_app: &str, v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
+    x.heading(cx, y, "Mouse"); y += 44.0;
+    if cfg.mice.is_empty() {
+        let t = if !st.scanned { "Looking for mice…" } else if st.mice.is_empty() { "No supported mouse connected" } else { "Reading the mouse…" };
+        x.c.text(t, R::new(cx, y, cw - 120.0, ROW), Font::Label, MUTED, Align::Left);
+        x.button(R::new(cx + cw - 100.0, y + 9.0, 100.0, 30.0), "Scan now", Cmd::MouseRescan, false, "");
+        return y + ROW;
+    }
+    let sel = v.sel.min(cfg.mice.len() - 1);
+    let mc = &cfg.mice[sel];
+    let live = st.mice.iter().find(|l| l.mouse.key == mc.key);
+    // Mouse picker (only when more than one is known).
+    if cfg.mice.len() > 1 {
+        let mut px = cx;
+        for (i, m) in cfg.mice.iter().enumerate() {
+            let on_now = st.mice.iter().any(|l| l.mouse.key == m.key);
+            let name = crate::config::short(&m.name, 22);
+            let w = 30.0 + name.chars().count() as f32 * 7.2;
+            x.button(R::new(px, y, w, 30.0), &name, Cmd::MouseSel(i), i == sel, if on_now { "Connected" } else { "Not connected" });
+            px += w + 8.0;
+        }
+        y += 42.0;
+    }
+    // Status card
+    let card = R::new(cx, y, cw, 52.0);
+    x.c.fill(card, 9.0, CARD);
+    x.c.icon(Icon::Mouse, cx + 24.0, card.cy(), 20.0, TEXT);
+    x.c.text(&crate::config::short(&mc.name, 44), R::new(cx + 46.0, y + 6.0, cw - 170.0, 22.0), Font::Label, TEXT, Align::Left);
+    let (sub, warn) = match live {
+        None => ("Not connected".to_string(), false),
+        Some(l) => {
+            let mut parts = vec![match l.mouse.link { glance_mouse::Link::Receiver => "Receiver".to_string(), glance_mouse::Link::Cable => "Cable".to_string() }];
+            if let Some(b) = l.status.battery { parts.push(format!("{b}%")); }
+            if l.status.charging == Some(true) { parts.push("charging".into()); }
+            match &l.error { Some(e) => (format!("{} · {}", parts.join(" · "), crate::config::short(e, 48)), true), None => (parts.join(" · "), false) }
+        }
+    };
+    x.c.text(&sub, R::new(cx + 46.0, y + 26.0, cw - 170.0, 18.0), Font::Small, if warn { ORANGE } else { MUTED }, Align::Left);
+    x.button(R::new(cx + cw - 110.0, y + 11.0, 98.0, 30.0), "Scan now", Cmd::MouseRescan, false, "");
+    y += 64.0;
+    // Profile tabs
+    let tab = v.tab.min(mc.profiles.len().saturating_sub(1));
+    let tw = (cw - 3.0 * 8.0) / 4.0;
+    for i in 0..mc.profiles.len() {
+        let r = R::new(cx + i as f32 * (tw + 8.0), y, tw, 32.0);
+        x.button(r, &format!("Profile {}", i + 1), Cmd::MouseTab(i), i == tab, "");
+    }
+    y += 44.0;
+    let p = &mc.profiles[tab];
+    let caps = live.map(|l| l.mouse.caps.clone());
+    // Apps that switch to this profile.
+    if tab == 0 {
+        x.label(cx, y, cw - 60.0, "Apps", "Every app not listed in another profile");
+        y += ROW;
+    } else {
+        x.label(cx, y, 120.0, "Apps", "");
+        let mut px = cx + 80.0;
+        let mut row_y = y + 9.0;
+        for (i, a) in p.apps.iter().enumerate() {
+            let w = 34.0 + a.chars().count() as f32 * 7.0;
+            if px + w > cx + cw { px = cx + 80.0; row_y += 38.0; }
+            let r = R::new(px, row_y, w, 30.0);
+            x.c.fill(r, 8.0, CARD);
+            x.c.text(a, R::new(r.x + 10.0, r.y, r.w - 30.0, r.h), Font::Small, TEXT, Align::Left);
+            x.icon_button(R::new(r.right() - 24.0, r.y + 3.0, 22.0, 24.0), Icon::Close, Cmd::MouseAppRemove(i), "Remove", true);
+            px += w + 6.0;
+        }
+        let quick = !last_app.is_empty() && !p.apps.iter().any(|a| a == last_app);
+        let mut items: Vec<(String, Cmd)> = Vec::new();
+        if quick { items.push((format!("+ {}", crate::config::short(last_app, 20)), Cmd::MouseAppQuick(last_app.to_string()))); }
+        items.push(("Add app…".into(), Cmd::MouseAppAdd));
+        for (t, c) in items {
+            let w = 26.0 + t.chars().count() as f32 * 7.2;
+            if px + w > cx + cw { px = cx + 80.0; row_y += 38.0; }
+            x.button(R::new(px, row_y, w, 30.0), &t, c, false, "");
+            px += w + 6.0;
+        }
+        y = row_y - 9.0 + ROW;
+    }
+    y += 4.0; x.divider(cx, y, cw); y += 8.0;
+    let Some(caps) = caps else {
+        x.c.text("Connect the mouse to change its settings", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
+        return y + ROW + 8.0 + buttons_section(x, p, v, cx, cw, y + ROW + 8.0, field_rect) - (y + ROW + 8.0);
+    };
+    // DPI stages: dot = default stage (and its LED colour), box = value (click to type).
+    x.label(cx, y, 80.0, "DPI", "");
+    let mut px = cx + 80.0;
+    for (i, d) in p.dpi.iter().enumerate() {
+        if px + 88.0 > cx + cw { px = cx + 80.0; y += 40.0; }
+        let r = R::new(px, y + 9.0, 88.0, 30.0);
+        let dot_id = x.id(Cmd::MouseStage(i));
+        let dot = R::new(r.x, r.y, 24.0, 30.0);
+        let col = if caps.stage_colors { p.colors.get(i).copied().unwrap_or(STAGE_COLORS[i % STAGE_COLORS.len()]) } else { MINT };
+        if i == p.stage as usize { x.c.circle(dot.cx(), dot.cy(), 6.0, col, 0.0, true); } else { x.c.circle(dot.cx(), dot.cy(), 5.5, if x.hot(dot_id) { TEXT } else { 0x4A515C }, 1.5, false); }
+        x.hits.push(Hit { id: dot_id, r: dot, tip: "Default stage".into(), focusable: true });
+        let vr = R::new(r.x + 24.0, r.y, 62.0, 30.0);
+        if v.field == Some(Field::Dpi(i)) {
+            x.c.fill(vr, 6.0, 0x0E0F14);
+            x.c.stroke(vr, 6.0, MINT, 1.0);
+            *field_rect = Some(R::new(vr.x + 6.0, vr.y + 3.0, vr.w - 12.0, vr.h - 6.0));
+        } else {
+            let id = x.id(Cmd::MouseDpiEdit(i));
+            x.c.fill(vr, 6.0, if x.hot(id) { CARD_HOVER } else { CARD });
+            x.c.text(&d.to_string(), vr, Font::Label, TEXT, Align::Center);
+            x.hits.push(Hit { id, r: vr, tip: format!("{}-{}", caps.dpi_min, caps.dpi_max), focusable: true });
+        }
+        px += 92.0;
+    }
+    if px + 64.0 > cx + cw { px = cx + 80.0; y += 40.0; }
+    if p.dpi.len() < caps.max_stages.max(1) as usize { x.icon_button(R::new(px, y + 10.0, 28.0, 28.0), Icon::Plus, Cmd::MouseDpiAdd, "Add stage", true); px += 32.0; }
+    if p.dpi.len() > 1 { x.icon_button(R::new(px, y + 10.0, 28.0, 28.0), Icon::Trash, Cmd::MouseDpiRemove, "Remove last stage", true); }
+    y += ROW;
+    if caps.stage_colors {
+        x.label(cx, y, 120.0, "Stage colours", "");
+        let mut px = cx + cw - p.dpi.len() as f32 * 34.0;
+        for i in 0..p.dpi.len() {
+            let col = p.colors.get(i).copied().unwrap_or(STAGE_COLORS[i % STAGE_COLORS.len()]);
+            let r = R::new(px + 6.0, y + 12.0, 24.0, 24.0);
+            let id = x.id(Cmd::MouseColor(i));
+            x.c.circle(r.cx(), r.cy(), 10.0, col, 0.0, true);
+            if x.hot(id) { x.c.circle(r.cx(), r.cy(), 13.5, MUTED, 1.0, false); }
+            x.hits.push(Hit { id, r, tip: format!("Stage {}", i + 1), focusable: true });
+            px += 34.0;
+        }
+        y += ROW;
+    }
+    if !caps.rates.is_empty() {
+        x.label(cx, y, 140.0, "Polling rate", "");
+        let items: Vec<(String, Cmd, bool)> = caps.rates.iter().map(|r| (rate_label(*r), Cmd::MouseRate(*r), *r == p.rate)).collect();
+        segments(x, cx + cw, y, &items);
+        y += ROW;
+    }
+    for o in &caps.options {
+        let cur = p.options.get(&o.id).copied();
+        match &o.kind {
+            glance_mouse::OptKind::Toggle => {
+                x.label(cx, y, cw - 60.0, &o.label, "");
+                let on = cur.unwrap_or(0) != 0;
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::MouseOpt(o.id.clone(), (!on) as u32), "");
+            }
+            glance_mouse::OptKind::Choice(list) => {
+                x.label(cx, y, 180.0, &o.label, "");
+                let width: usize = list.iter().map(|(_, l)| l.chars().count() + 3).sum();
+                if list.len() <= 6 && width < 44 {
+                    let items: Vec<(String, Cmd, bool)> = list.iter().map(|(val, l)| (l.clone(), Cmd::MouseOpt(o.id.clone(), *val), cur == Some(*val))).collect();
+                    segments(x, cx + cw, y, &items);
+                } else {
+                    let i = list.iter().position(|(val, _)| Some(*val) == cur).unwrap_or(0);
+                    let text = list.get(i).map(|(_, l)| l.clone()).unwrap_or_default();
+                    let prev = list.get(i.saturating_sub(1)).map(|(v, _)| *v).unwrap_or(0);
+                    let next = list.get((i + 1).min(list.len().saturating_sub(1))).map(|(v, _)| *v).unwrap_or(0);
+                    stepper(x, cx + cw, y, &text, Cmd::MouseOpt(o.id.clone(), prev), Cmd::MouseOpt(o.id.clone(), next), i > 0, i + 1 < list.len());
+                }
+            }
+            glance_mouse::OptKind::Range { min, max, step, unit } => {
+                x.label(cx, y, 180.0, &o.label, "");
+                let val = cur.unwrap_or(*min).clamp(*min, *max);
+                let step = (*step).max(1);
+                stepper(x, cx + cw, y, &format!("{val}{}{unit}", if unit.is_empty() || unit == "%" { "" } else { " " }),
+                    Cmd::MouseOpt(o.id.clone(), val.saturating_sub(step).max(*min)), Cmd::MouseOpt(o.id.clone(), (val + step).min(*max)), val > *min, val < *max);
+            }
+        }
+        y += ROW;
+    }
+    y += 4.0; x.divider(cx, y, cw); y += 8.0;
+    buttons_section(x, p, v, cx, cw, y, field_rect)
+}
+
+/// Middle / back / forward bindings of the profile; returns the y below them.
+fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
+    for b in MButton::ALL {
+        let bind = p.bind(b);
+        x.label(cx, y, 150.0, b.label(), "");
+        let repeat_w = if bind.repeat { 200.0 } else { 96.0 };
+        let fr = R::new(cx + 150.0, y + 9.0, cw - 150.0 - repeat_w - 8.0, 30.0);
+        if v.field == Some(Field::Keys(b)) {
+            x.c.fill(fr, 6.0, 0x0E0F14);
+            x.c.stroke(fr, 6.0, MINT, 1.0);
+            *field_rect = Some(R::new(fr.x + 8.0, fr.y + 3.0, fr.w - 16.0, fr.h - 6.0));
+        } else {
+            let id = x.id(Cmd::MouseKeysEdit(b));
+            x.c.fill(fr, 6.0, if x.hot(id) { CARD_HOVER } else { CARD });
+            let empty = bind.keys.trim().is_empty();
+            x.c.text(if empty { "Default" } else { &bind.keys }, R::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Label, if empty { MUTED } else { TEXT }, Align::Left);
+            x.hits.push(Hit { id, r: fr, tip: "Ctrl+C · Enter, P · 100ms · \"text\" · Click · Capture".into(), focusable: true });
+        }
+        let rx = cx + cw - repeat_w;
+        x.check(rx + 4.0, y + ROW / 2.0, bind.repeat, Cmd::MouseRepeat(b), "Repeat while held");
+        x.c.text("Repeat", R::new(rx + 30.0, y, 60.0, ROW), Font::Small, MUTED, Align::Left);
+        if bind.repeat {
+            let sx = rx + 86.0;
+            x.icon_button(R::new(sx, y + 10.0, 26.0, 28.0), Icon::Down, Cmd::MouseInterval(b, -10), "Faster", bind.interval_ms > 10);
+            x.c.text(&format!("{} ms", bind.interval_ms), R::new(sx + 26.0, y, 62.0, ROW), Font::Label, TEXT, Align::Center);
+            x.icon_button(R::new(sx + 88.0, y + 10.0, 26.0, 28.0), Icon::Up, Cmd::MouseInterval(b, 10), "Slower", bind.interval_ms < 1000);
+        }
+        y += ROW;
+    }
+    y
+}
+
+/// The profile being edited: (mouse index, tab).
+fn mouse_target(app: &App) -> Option<(usize, usize)> {
+    let s = app.settings.as_ref()?;
+    if app.cfg.mice.is_empty() { return None; }
+    let m = s.mouse_sel.min(app.cfg.mice.len() - 1);
+    Some((m, s.mouse_tab.min(crate::config::MOUSE_PROFILES - 1)))
+}
+
+fn mouse_caps(app: &App, m: usize) -> Option<glance_mouse::Caps> {
+    let key = &app.cfg.mice.get(m)?.key;
+    app.mice.snapshot().mice.into_iter().find(|l| &l.mouse.key == key).map(|l| l.mouse.caps)
+}
+
+/// Saves the config and sends the edited profile to the mouse.
+fn mouse_saved(app: &mut App, m: usize) {
+    app.cfg.normalize();
+    app.cfg.save();
+    let key = app.cfg.mice.get(m).map(|c| c.key.clone());
+    app.apply_mouse(key.as_deref());
+    if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+}
+
+fn run_mouse(app: &mut App, cmd: Cmd) {
+    match cmd {
+        Cmd::MouseSel(i) => { if let Some(s) = app.settings.as_mut() { s.mouse_sel = i; s.mouse_tab = 0; s.close_rename(); } app.apply_mouse(None); return; }
+        Cmd::MouseTab(i) => { if let Some(s) = app.settings.as_mut() { s.mouse_tab = i; s.close_rename(); } app.apply_mouse(None); return; }
+        Cmd::MouseRescan => { app.mice.rescan(); set_message(app, "Scanning…".into(), false); return; }
+        _ => {}
+    }
+    let Some((m, t)) = mouse_target(app) else { return };
+    let caps = mouse_caps(app, m);
+    match cmd {
+        Cmd::MouseDpiEdit(i) => {
+            let v = app.cfg.mice[m].profiles[t].dpi.get(i).copied().unwrap_or(800);
+            if let Some(s) = app.settings.as_mut() { s.open_field(Field::Dpi(i), i, &v.to_string()); }
+            return;
+        }
+        Cmd::MouseKeysEdit(b) => {
+            let v = app.cfg.mice[m].profiles[t].bind(b).keys.clone();
+            if let Some(s) = app.settings.as_mut() { s.open_field(Field::Keys(b), 0, &v); }
+            return;
+        }
+        Cmd::MouseAppAdd => {
+            app.defer(move || {
+                if let Some(path) = pick(false, &[("Apps", "*.exe")], "Choose an app") {
+                    let exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+                    with_app(|a| { if let Some(p) = a.cfg.mice.get_mut(m).and_then(|c| c.profiles.get_mut(t)) { if !p.apps.contains(&exe) { p.apps.push(exe); } } mouse_saved(a, m); });
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
+    let p = &mut app.cfg.mice[m].profiles[t];
+    match cmd {
+        Cmd::MouseStage(i) => p.stage = i as u8,
+        Cmd::MouseDpiAdd => {
+            let max = caps.as_ref().map(|c| c.dpi_max).unwrap_or(12000);
+            let next = (p.dpi.last().copied().unwrap_or(800) * 2).min(max);
+            p.dpi.push(next);
+        }
+        Cmd::MouseDpiRemove => { if p.dpi.len() > 1 { p.dpi.pop(); } }
+        Cmd::MouseRate(r) => p.rate = r,
+        Cmd::MouseOpt(id, v) => { p.options.insert(id, v); }
+        Cmd::MouseColor(i) => {
+            while p.colors.len() <= i { let n = p.colors.len(); p.colors.push(STAGE_COLORS[n % STAGE_COLORS.len()]); }
+            let pos = STAGE_COLORS.iter().position(|c| *c == p.colors[i]).map(|x| x + 1).unwrap_or(0);
+            p.colors[i] = STAGE_COLORS[pos % STAGE_COLORS.len()];
+        }
+        Cmd::MouseRepeat(b) => { let bb = p.bind_mut(b); bb.repeat = !bb.repeat; }
+        Cmd::MouseInterval(b, d) => { let bb = p.bind_mut(b); bb.interval_ms = (bb.interval_ms as i32 + d).clamp(10, 1000) as u32; }
+        Cmd::MouseAppQuick(exe) => { if !p.apps.contains(&exe) { p.apps.push(exe); } }
+        Cmd::MouseAppRemove(i) => { if i < p.apps.len() { p.apps.remove(i); } }
+        _ => return,
+    }
+    mouse_saved(app, m);
+}
+
+/// Enter in the DPI or button field.
+fn finish_mouse_field(app: &mut App, field: Field, text: &str) {
+    let Some((m, t)) = mouse_target(app) else { return };
+    match field {
+        Field::Dpi(i) => {
+            let caps = mouse_caps(app, m);
+            let Ok(v) = text.trim().parse::<u32>() else { set_message(app, "Type a number".into(), true); return };
+            let (lo, hi, step) = caps.map(|c| (c.dpi_min, c.dpi_max, c.dpi_step.max(1))).unwrap_or((100, 26000, 50));
+            let v = ((v.clamp(lo, hi) + step / 2) / step * step).clamp(lo, hi);
+            if let Some(d) = app.cfg.mice[m].profiles[t].dpi.get_mut(i) { *d = v; }
+        }
+        Field::Keys(b) => {
+            if !text.trim().is_empty() {
+                if let Err(e) = crate::macros::parse(text) { set_message(app, format!("Not understood: {e}"), true); return; }
+            }
+            app.cfg.mice[m].profiles[t].bind_mut(b).keys = text.trim().to_string();
+        }
+        Field::Device => return,
+    }
+    mouse_saved(app, m);
+}
+
+/// `--preview`: Settings › Mouse content for sample mice (no window, no hardware).
+pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mouse::State, sel: usize, tab: usize) -> f32 {
+    let mut hits = Vec::new();
+    let mut cmds = Vec::new();
+    let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover: Id::None };
+    let mut fr = None;
+    let cw = W - NAV_W - 56.0;
+    paint_mouse(&mut x, cfg, st, "game.exe", MouseView { sel, tab, field: None }, 28.0, cw, 22.0, &mut fr)
+}

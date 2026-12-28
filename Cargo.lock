@@ -58,6 +58,7 @@ version = "0.1.23"
 dependencies = [
  "glance-battery",
  "glance-capture",
+ "glance-mouse",
  "glance-sensors",
  "glance-update",
  "serde",
@@ -82,6 +83,13 @@ version = "0.1.23"
 dependencies = [
  "qrcode",
  "rqrr",
+ "windows",
+]
+
+[[package]]
+name = "glance-mouse"
+version = "0.1.23"
+dependencies = [
  "windows",
 ]
 

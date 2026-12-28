@@ -1,0 +1,306 @@
+//! Mouse configuration at run time: one worker thread owns the glance_mouse calls (they block), the
+//! UI thread decides which profile each mouse should use (foreground app, or the tab being edited
+//! in Settings) and sends it over. The worker also re-applies the profile when a mouse comes back
+//! (power cycle, receiver or cable plugged) and keeps the onboard slot of ATK mice in sync.
+use crate::config::{MouseCfg, MouseProfile};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_APP_MOUSE: u32 = WM_APP + 41;
+pub const WM_APP_FOREGROUND: u32 = WM_APP + 42;
+
+#[derive(Clone, Debug)]
+pub struct Live {
+    pub mouse: glance_mouse::Mouse,
+    /// Profile index (0-based) last applied by Glance.
+    pub active: usize,
+    pub status: glance_mouse::Status,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub mice: Vec<Live>,
+    pub scanned: bool,
+    /// Settings read from a mouse seen for the first time: (key, name, one per onboard slot).
+    pub imports: Vec<(String, String, Vec<glance_mouse::Settings>)>,
+}
+
+enum Cmd {
+    Scan,
+    /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it.
+    Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
+}
+
+pub struct Mice {
+    tx: Sender<Cmd>,
+    pub state: Arc<Mutex<State>>,
+    /// Lower-case exe of the last foreground app that is not Glance.
+    pub last_app: String,
+    /// Settings › Mouse is showing this (mouse key, profile tab): it wins over the foreground rule.
+    pub editing: Option<(String, usize)>,
+}
+
+pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
+    // Glance plays the button bindings itself, so the mouse sends plain buttons.
+    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, ..Default::default() }
+}
+
+pub fn from_settings(s: &glance_mouse::Settings, into: &mut MouseProfile) {
+    into.dpi = s.dpi.clone();
+    into.stage = s.stage;
+    into.rate = s.rate;
+    into.colors = s.colors.clone();
+    into.options = s.options.clone();
+    for b in crate::config::MButton::ALL {
+        let k = match b { crate::config::MButton::Middle => "middle", crate::config::MButton::Back => "back", crate::config::MButton::Forward => "forward" };
+        if let Some(t) = s.binds.get(k) { into.bind_mut(b).keys = t.clone(); }
+    }
+}
+
+/// Same settings for the purpose of syncing (fields the mouse does not report are ignored).
+fn same(m: &glance_mouse::Mouse, a: &glance_mouse::Settings, b: &glance_mouse::Settings) -> bool {
+    a.dpi == b.dpi && a.stage == b.stage && a.rate == b.rate && (!m.caps.stage_colors || a.colors == b.colors)
+        && m.caps.options.iter().all(|o| a.options.get(&o.id) == b.options.get(&o.id))
+}
+
+impl Mice {
+    pub fn start(main: HWND) -> Mice {
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(State::default()));
+        let st = state.clone();
+        let main_raw = main.0 as isize;
+        std::thread::spawn(move || worker(rx, st, main_raw));
+        let _ = tx.send(Cmd::Scan);
+        unsafe {
+            // Out of context: the callback runs on this (UI) thread's message loop.
+            let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+        MAIN.store(main_raw, std::sync::atomic::Ordering::Relaxed);
+        Mice { tx, state, last_app: String::new(), editing: None }
+    }
+
+    pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
+
+    pub fn snapshot(&self) -> State { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+
+    /// Profile each connected mouse should use now.
+    pub fn wanted(&self, cfg: &crate::config::Config, key: &str) -> usize {
+        if let Some((k, p)) = &self.editing { if k == key { return *p; } }
+        cfg.mouse_profile_for(key, &self.last_app)
+    }
+
+    /// Sends every connected mouse its wanted profile (only when it changes, unless `force_key`).
+    pub fn sync(&self, cfg: &crate::config::Config, store_key: Option<&str>) {
+        let st = self.snapshot();
+        for l in &st.mice {
+            let Some(mc) = cfg.mouse(&l.mouse.key) else { continue };
+            let want = self.wanted(cfg, &l.mouse.key);
+            let store = store_key == Some(l.mouse.key.as_str());
+            if want != l.active || store {
+                if let Some(p) = mc.profiles.get(want) {
+                    let _ = self.tx.send(Cmd::Apply { key: l.mouse.key.clone(), profile: want, s: to_settings(p), store });
+                }
+            }
+        }
+    }
+
+    /// Button bindings of the profile in use on the first connected, configured mouse.
+    pub fn bindings(&self, cfg: &crate::config::Config) -> Option<MouseProfile> {
+        let st = self.snapshot();
+        st.mice.iter().find_map(|l| cfg.mouse(&l.mouse.key).and_then(|m| m.profiles.get(self.wanted(cfg, &l.mouse.key)).cloned()))
+    }
+}
+
+static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let h = MAIN.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe { let _ = PostMessageW(Some(HWND(h as _)), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0)); }
+}
+
+/// Lower-case file name of the foreground window's process ("" when unknown).
+pub fn foreground_exe() -> String {
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == 0 { return String::new(); }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        if !ok { return String::new(); }
+        let p = String::from_utf16_lossy(&buf[..n as usize]);
+        p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+    }
+}
+
+// ---------------------------------------------------------------- worker
+
+fn post(main: isize) { unsafe { let _ = PostMessageW(Some(HWND(main as _)), WM_APP_MOUSE, WPARAM(0), LPARAM(0)); } }
+
+fn locked<R>(f: impl FnOnce() -> R) -> R { glance_battery::exclusive(f) }
+
+fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
+    // Settings each mouse should have, so a mouse that comes back gets them again.
+    let mut wanted: std::collections::HashMap<String, (usize, glance_mouse::Settings)> = Default::default();
+    let mut last_check = Instant::now();
+    let mut last_scan = Instant::now();
+    let mut online: std::collections::HashMap<String, bool> = Default::default();
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(c) => Some(c),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        match cmd {
+            Some(Cmd::Scan) => { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
+            Some(Cmd::Apply { key, profile, s, store }) => {
+                let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());
+                wanted.insert(key.clone(), (profile, s.clone()));
+                if let Some(m) = m {
+                    let r = locked(|| apply(&m, profile, &s, store));
+                    if let Err(e) = &r { crate::log(&format!("mouse {}: profile {} not applied: {e}", m.name, profile + 1)); }
+                    let mut st = state.lock().unwrap();
+                    if let Some(l) = st.mice.iter_mut().find(|l| l.mouse.key == key) { l.active = profile; l.error = r.err(); }
+                    drop(st);
+                    post(main);
+                }
+            }
+            None => {
+                // Every 15 s: a mouse that stopped answering (switched off, asleep) and answers again
+                // gets its profile again; ATK mice also get their slot back if something switched it.
+                if last_check.elapsed() > Duration::from_secs(15) {
+                    last_check = Instant::now();
+                    let mice: Vec<_> = state.lock().unwrap().mice.iter().map(|l| l.mouse.clone()).collect();
+                    for m in mice {
+                        let stat = locked(|| glance_mouse::status(&m));
+                        let up = stat.battery.is_some() || stat.profile.is_some();
+                        let was_up = online.insert(m.key.clone(), up).unwrap_or(true);
+                        let slot_moved = m.caps.profiles > 1 && up && wanted.get(&m.key).map(|(p, _)| stat.profile.map(|x| x as usize != *p).unwrap_or(false)).unwrap_or(false);
+                        if let Some(l) = state.lock().unwrap().mice.iter_mut().find(|l| l.mouse.key == m.key) { l.status = stat; }
+                        if up && (!was_up || slot_moved) {
+                            if let Some((p, s)) = wanted.get(&m.key).cloned() {
+                                crate::log(&format!("mouse {}: back online, applying profile {} again", m.name, p + 1));
+                                let _ = locked(|| apply(&m, p, &s, false));
+                            }
+                        }
+                    }
+                    post(main);
+                }
+                if last_scan.elapsed() > Duration::from_secs(120) { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
+            }
+        }
+    }
+}
+
+/// Vendor software that sets the same mouse: while it runs, Glance only reads (two writers fight).
+fn vendor_running(family: glance_mouse::Family) -> Option<&'static str> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let names: &[(&str, &str)] = match family {
+        glance_mouse::Family::Logitech => &[("lghub_agent.exe", "G HUB"), ("lghub.exe", "G HUB"), ("lcore.exe", "Logitech Gaming Software")],
+        glance_mouse::Family::Atk => &[("atk hub.exe", "ATK HUB"), ("atkhub.exe", "ATK HUB"), ("vxe hub.exe", "VXE HUB"), ("vgn vhub.exe", "VGN HUB"), ("vhub.exe", "VGN HUB")],
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = None;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                let exe = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+                if let Some((_, v)) = names.iter().find(|(x, _)| *x == exe) { found = Some(*v); break; }
+                if Process32NextW(snap, &mut e).is_err() { break; }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+fn apply(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, store: bool) -> Result<(), String> {
+    if let Some(v) = vendor_running(m.family) { return Err(format!("{v} is running: quit it so Glance can set this mouse")); }
+    if m.caps.profiles > 1 {
+        glance_mouse::select_profile(m, profile as u8)?;
+        // The slot keeps its own settings; write only when they differ from the profile.
+        let cur = glance_mouse::read(m)?;
+        if store || !same(m, &cur, s) { glance_mouse::write(m, s)?; }
+        Ok(())
+    } else if profile == 0 && store {
+        // Single-slot mice: profile 1 lives in the mouse (used without Glance), the others are live only.
+        glance_mouse::write(m, s)
+    } else {
+        glance_mouse::apply_live(m, s)
+    }
+}
+
+fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String, (usize, glance_mouse::Settings)>, main: isize) {
+    let found = locked(glance_mouse::scan);
+    let mut st = state.lock().unwrap();
+    let before: Vec<String> = st.mice.iter().map(|l| l.mouse.key.clone()).collect();
+    let mut mice = Vec::new();
+    let mut fresh = Vec::new();
+    for m in found {
+        let old = st.mice.iter().find(|l| l.mouse.key == m.key);
+        // A mouse that (re)appeared gets its profile applied again (usize::MAX forces the UI to resend).
+        let active = match old { Some(l) if before.contains(&m.key) && l.mouse.link == m.link => l.active, _ => usize::MAX };
+        if active == usize::MAX { fresh.push(m.clone()); }
+        mice.push(Live { mouse: m, active, status: Default::default(), error: None });
+    }
+    st.mice = mice;
+    st.scanned = true;
+    drop(st);
+    for m in fresh {
+        crate::log(&format!("mouse found: {} [{}] {:?}", m.name, m.key, m.link));
+        // Remember what the mouse holds so a first-time mouse starts from its own settings.
+        let mut slots = Vec::new();
+        locked(|| {
+            if m.caps.profiles > 1 {
+                let orig = glance_mouse::status(&m).profile;
+                for i in 0..m.caps.profiles {
+                    if glance_mouse::select_profile(&m, i).is_ok() { if let Ok(s) = glance_mouse::read(&m) { slots.push(s); } }
+                }
+                if let Some(o) = orig { let _ = glance_mouse::select_profile(&m, o); }
+            } else if let Ok(s) = glance_mouse::read(&m) {
+                slots.push(s);
+            }
+        });
+        let stat = locked(|| glance_mouse::status(&m));
+        let mut st = state.lock().unwrap();
+        if let Some(l) = st.mice.iter_mut().find(|l| l.mouse.key == m.key) { l.status = stat; }
+        if !slots.is_empty() { st.imports.push((m.key.clone(), m.name.clone(), slots)); }
+        wanted.remove(&m.key);
+    }
+    post(main);
+}
+
+/// Adds mice seen for the first time to the config, with the settings they hold. Returns true when
+/// the config changed.
+pub fn take_imports(state: &Arc<Mutex<State>>, cfg: &mut crate::config::Config) -> bool {
+    let imports = std::mem::take(&mut state.lock().unwrap().imports);
+    let mut changed = false;
+    for (key, name, slots) in imports {
+        if let Some(m) = cfg.mice.iter_mut().find(|m| m.key == key) {
+            if m.name != name { m.name = name.clone(); changed = true; }
+            if m.imported { continue; }
+        }
+        let mut mc = MouseCfg { key: key.clone(), name, imported: true, profiles: Vec::new() };
+        for i in 0..crate::config::MOUSE_PROFILES {
+            let mut p = MouseProfile::default();
+            if let Some(s) = slots.get(i).or(slots.first()) { from_settings(s, &mut p); }
+            mc.profiles.push(p);
+        }
+        cfg.mice.retain(|m| m.key != key);
+        cfg.mice.push(mc);
+        changed = true;
+    }
+    if changed { cfg.normalize(); }
+    changed
+}

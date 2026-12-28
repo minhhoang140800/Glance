@@ -60,6 +60,13 @@ pub fn shutdown() {
 
 static DRIVER_LOCK: Mutex<()> = Mutex::new(());
 
+/// Runs `f` while no battery poll is talking to devices (other HID users on the same device, such
+/// as mouse configuration, call through here so requests and replies do not interleave).
+pub fn exclusive<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = DRIVER_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    f()
+}
+
 /// Diagnostic text (HID collections and raw replies) for controllers that are not read yet.
 pub fn probe() -> String {
     let _guard = DRIVER_LOCK

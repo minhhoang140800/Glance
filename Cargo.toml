@@ -18,6 +18,7 @@ glance-battery = { path = "crates/glance-battery" }
 glance-sensors = { path = "crates/glance-sensors" }
 glance-capture = { path = "crates/glance-capture" }
 glance-update = { path = "crates/glance-update" }
+glance-mouse = { path = "crates/glance-mouse" }
 
 [profile.release]
 opt-level = "s"

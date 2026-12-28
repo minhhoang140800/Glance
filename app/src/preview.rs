@@ -84,5 +84,31 @@ pub fn run(dir: &str) -> Result<(), String> {
         let bw = views::bar_width(&v);
         render(&dir.join(format!("bar-{name}.png")), bw, views::BAR_H, |c| views::draw_bar(c, &v, &mut hits, crate::ui::Id::None))?;
     }
+    mouse_pages(dir)?;
+    Ok(())
+}
+
+fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
+    use crate::config::{ButtonBind, MouseCfg, MouseProfile};
+    let mice = glance_mouse::demo_mice();
+    let mut cfg = crate::config::Config::default();
+    for m in &mice {
+        let mut p = MouseProfile { dpi: vec![800, 1200, 1600, 3200, 6400, 12000], stage: 1, rate: 1000, ..Default::default() };
+        if m.caps.stage_colors { p.colors = vec![0xE5484D, 0x46A758, 0x3E8EED, 0xF7D154]; p.options.insert("lod".into(), 1); p.options.insert("debounce".into(), 4); p.options.insert("motion_sync".into(), 1); p.options.insert("sleep".into(), 60); p.options.insert("sensor_mode".into(), 1); }
+        p.back = ButtonBind { keys: "Ctrl+C".into(), ..Default::default() };
+        p.forward = ButtonBind { keys: "Enter, P".into(), repeat: true, interval_ms: 40 };
+        let mut g = p.clone();
+        g.apps = vec!["valorant.exe".into(), "cs2.exe".into()];
+        g.dpi = vec![400, 800];
+        cfg.mice.push(MouseCfg { key: m.key.clone(), name: m.name.clone(), imported: true, profiles: vec![p, g.clone(), g.clone(), g] });
+    }
+    let st = crate::mouse::State {
+        mice: mice.into_iter().map(|m| crate::mouse::Live { mouse: m, active: 0, status: glance_mouse::Status { battery: Some(90), charging: Some(false), profile: Some(0) }, error: None }).collect(),
+        scanned: true,
+        imports: Vec::new(),
+    };
+    for (name, sel, tab) in [("mouse-g304", 0, 0), ("mouse-vxe", 1, 1)] {
+        render(&dir.join(format!("{name}.png")), 584.0, 980.0, |c| { crate::settings::preview_mouse(c, &cfg, &st, sel, tab); })?;
+    }
     Ok(())
 }

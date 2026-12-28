@@ -32,6 +32,8 @@ const T_FLASH: usize = 4;
 const T_UPDATE_CHECK: usize = 5;
 /// A single click that opens the panel waits this long for a possible double click (opens Settings).
 const T_CLICK: usize = 6;
+/// Device arrivals come in bursts: one mouse scan after the last of them.
+const T_MOUSE_SCAN: usize = 7;
 
 pub const MAIN_TITLE: &str = "Glance (main)";
 
@@ -57,6 +59,7 @@ pub struct App {
     pub toast: Surface,
     pub tip: Surface,
     pub settings: Option<crate::settings::Settings>,
+    pub mice: crate::mouse::Mice,
     pub tray: Tray,
     pub strip: crate::taskstrip::Strip,
     pub view: View,
@@ -142,6 +145,7 @@ pub fn run(shared: Arc<Shared>) {
         toast: Surface::new(toast),
         tip: Surface::new(tip),
         settings: None,
+        mice: crate::mouse::Mice::start(main),
         tray: Tray::new(main),
         strip: crate::taskstrip::Strip::new(),
         view: View::default(),
@@ -1307,6 +1311,7 @@ impl App {
                     T_TIP => self.show_tip(),
                     T_CLICK => { win::kill_timer(self.main, T_CLICK); if std::mem::take(&mut self.pending_show) { self.show_panel(); } }
                     T_TOAST => self.close_toast(),
+                    T_MOUSE_SCAN => { win::kill_timer(self.main, T_MOUSE_SCAN); self.mice.rescan(); }
                     T_FLASH => { win::kill_timer(self.main, T_FLASH); self.flash = None; self.refresh(false); }
                     T_UPDATE_CHECK => {
                         win::set_timer(self.main, T_UPDATE_CHECK, 3_600_000);
@@ -1321,7 +1326,13 @@ impl App {
                 if wp.0 == PBT_APMRESUMEAUTOMATIC { self.shared.refresh_battery(); }
                 Some(LRESULT(1))
             }
-            WM_DEVICECHANGE => { self.shared.refresh_battery(); Some(LRESULT(1)) }
+            WM_DEVICECHANGE => { self.shared.refresh_battery(); win::set_timer(self.main, T_MOUSE_SCAN, 1500); Some(LRESULT(1)) }
+            crate::mouse::WM_APP_MOUSE => { self.mouse_changed(); Some(LRESULT(0)) }
+            crate::mouse::WM_APP_FOREGROUND => {
+                let exe = crate::mouse::foreground_exe();
+                if !exe.is_empty() && exe != "glance.exe" && exe != self.mice.last_app { self.mice.last_app = exe; self.apply_mouse(None); }
+                Some(LRESULT(0))
+            }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if win::is_visible(self.bar.hwnd) { self.layout_bar(); }
                 self.strip.update();
@@ -1333,6 +1344,27 @@ impl App {
             m if m == self.wm_taskbar_created => { self.tray.readd(); self.strip.update(); self.refresh(false); Some(LRESULT(0)) }
             _ => None,
         }
+    }
+
+    /// New mouse state from the worker: adopt first-seen mice, resend profiles, redraw Settings.
+    fn mouse_changed(&mut self) {
+        if crate::mouse::take_imports(&self.mice.state, &mut self.cfg) { self.cfg.save(); }
+        self.apply_mouse(None);
+        if let Some(s) = self.settings.as_ref() { if s.page == crate::settings::PAGE_MOUSE { win::invalidate(s.surface.hwnd); } }
+    }
+
+    /// Sends each mouse the profile it should use now and arms that profile's button macros.
+    /// `stored` = key of a mouse whose profile was just edited (written to the mouse).
+    pub fn apply_mouse(&mut self, stored: Option<&str>) {
+        // The profile tab open in Settings › Mouse is the one in use while Settings is shown.
+        self.mice.editing = self.settings.as_ref()
+            .filter(|s| s.page == crate::settings::PAGE_MOUSE && win::is_visible(s.surface.hwnd))
+            .and_then(|s| self.cfg.mice.get(s.mouse_sel).map(|m| (m.key.clone(), s.mouse_tab)));
+        self.mice.sync(&self.cfg, stored);
+        let p = self.mice.bindings(&self.cfg);
+        let pick = |b: crate::config::MButton| p.as_ref().map(|p| p.bind(b).clone()).filter(|x| !x.keys.trim().is_empty());
+        use crate::config::MButton::*;
+        crate::macros::set(self.main, [(Middle, pick(Middle)), (Back, pick(Back)), (Forward, pick(Forward))]);
     }
 
     fn toggle_panel_hotkey(&mut self) {

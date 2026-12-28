@@ -19,6 +19,7 @@ gcc breaks when its own install path has spaces, so WinLibs is reached through t
 | `app/` | core | the `glance.exe` binary: tray, hotkeys, panel, bar, toast, settings, config, snippets, actions |
 | `crates/glance-battery` | battery | BatteryHub C++ drivers compiled by `build.rs` + C shim + Rust API |
 | `crates/glance-sensors` | sensors | CPU load, memory, CPU temp (PawnIO), GPU temp (D3DKMT / NVML) |
+| `crates/glance-mouse` | mouse | gaming-mouse settings over HID: `logitech.rs` (HID++ 2.0: 0x2201 DPI, 0x8060 rate, 0x8100 onboard profile), `atk.rs` (VXE / ATK CompX, 4 onboard slots); app side in `app/src/mouse.rs` (worker, per-app profile) and `app/src/macros.rs` (button macros, WH_MOUSE_LL + SendInput) |
 | `crates/glance-capture` | capture | freeze screens, select region, annotate, redact, copy / save PNG |
 | `crates/glance-update` | update | GitHub Releases check, download, silent install; light update (glance.exe.lzms + Glance-Update.json) when base.id matches |
 | `installer/` | update | Inno Setup script (one setup .exe, admin, scheduled task at logon) |

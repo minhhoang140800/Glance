@@ -120,6 +120,73 @@ pub fn vk_name(vk: u32) -> String {
     }
 }
 
+/// Mouse buttons Glance can rebind in software (they reach Windows as these buttons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MButton { Middle, Back, Forward }
+
+impl MButton {
+    pub const ALL: [MButton; 3] = [MButton::Middle, MButton::Back, MButton::Forward];
+    pub fn label(self) -> &'static str {
+        match self { MButton::Middle => "Middle button", MButton::Back => "Back button", MButton::Forward => "Forward button" }
+    }
+}
+
+/// What a mouse button does. `keys` uses the macro syntax of `crate::macros` ("Ctrl+C",
+/// "Enter, P", "Shift+A, 100ms, \"text\"", "Capture"); empty = the button's normal action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ButtonBind {
+    pub keys: String,
+    /// Repeat while the button is held (tap spam), every `interval_ms`.
+    pub repeat: bool,
+    pub interval_ms: u32,
+}
+
+impl Default for ButtonBind {
+    fn default() -> Self { ButtonBind { keys: String::new(), repeat: false, interval_ms: 30 } }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseProfile {
+    pub name: String,
+    pub dpi: Vec<u32>,
+    pub stage: u8,
+    pub rate: u16,
+    pub colors: Vec<u32>,
+    pub options: std::collections::BTreeMap<String, u32>,
+    /// Executable names (lower case, "game.exe") that switch to this profile. Ignored on profile 1,
+    /// which applies to every other app.
+    pub apps: Vec<String>,
+    pub middle: ButtonBind,
+    pub back: ButtonBind,
+    pub forward: ButtonBind,
+}
+
+impl Default for MouseProfile {
+    fn default() -> Self {
+        MouseProfile { name: String::new(), dpi: vec![800, 1600], stage: 0, rate: 1000, colors: Vec::new(), options: Default::default(), apps: Vec::new(), middle: Default::default(), back: Default::default(), forward: Default::default() }
+    }
+}
+
+impl MouseProfile {
+    pub fn bind(&self, b: MButton) -> &ButtonBind { match b { MButton::Middle => &self.middle, MButton::Back => &self.back, MButton::Forward => &self.forward } }
+    pub fn bind_mut(&mut self, b: MButton) -> &mut ButtonBind { match b { MButton::Middle => &mut self.middle, MButton::Back => &mut self.back, MButton::Forward => &mut self.forward } }
+}
+
+pub const MOUSE_PROFILES: usize = 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseCfg {
+    /// glance_mouse::Mouse::key (model, same on receiver and cable).
+    pub key: String,
+    pub name: String,
+    /// Settings were read from the mouse once (first time it was seen).
+    pub imported: bool,
+    pub profiles: Vec<MouseProfile>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedPos {
     /// Top-left in physical pixels.
@@ -156,6 +223,8 @@ pub struct Config {
     pub welcomed: bool,
     /// Tray devices as a strip on the taskbar (glyph beside "93%") instead of two tray icons each.
     pub tray_strip: bool,
+    /// Mice configured in Settings › Mouse, four profiles each.
+    pub mice: Vec<MouseCfg>,
 }
 
 impl Default for Config {
@@ -188,6 +257,7 @@ impl Default for Config {
             show_new_devices: true,
             welcomed: false,
             tray_strip: false,
+            mice: Vec::new(),
         }
     }
 }
@@ -236,6 +306,28 @@ impl Config {
             if let Some(d) = self.devices.iter_mut().find(|d| d.key == k) { d.tray = true; }
         }
         self.actions.truncate(24);
+        let mut mice = Vec::new();
+        self.mice.retain(|m| { let fresh = !m.key.is_empty() && !mice.contains(&m.key); mice.push(m.key.clone()); fresh });
+        for m in &mut self.mice {
+            m.profiles.truncate(MOUSE_PROFILES);
+            while m.profiles.len() < MOUSE_PROFILES { let p = m.profiles.first().cloned().map(|mut p| { p.apps.clear(); p }).unwrap_or_default(); m.profiles.push(p); }
+            for p in &mut m.profiles {
+                p.dpi.truncate(5);
+                if p.dpi.is_empty() { p.dpi.push(800); }
+                if p.stage as usize >= p.dpi.len() { p.stage = 0; }
+                for a in &mut p.apps { *a = a.trim().to_lowercase(); }
+                p.apps.retain(|a| !a.is_empty());
+                for b in [&mut p.middle, &mut p.back, &mut p.forward] { b.interval_ms = b.interval_ms.clamp(10, 1000); }
+            }
+        }
+    }
+
+    pub fn mouse(&self, key: &str) -> Option<&MouseCfg> { self.mice.iter().find(|m| m.key == key) }
+
+    /// Profile index for the foreground app `exe` (lower case file name): the first profile 2..4 that
+    /// lists it, else profile 1.
+    pub fn mouse_profile_for(&self, key: &str, exe: &str) -> usize {
+        self.mouse(key).and_then(|m| m.profiles.iter().enumerate().skip(1).find(|(_, p)| p.apps.iter().any(|a| a == exe)).map(|(i, _)| i)).unwrap_or(0)
     }
 
     pub fn save(&self) {

@@ -9,6 +9,8 @@ mod elevate;
 mod gfx;
 mod imageio;
 mod keyhook;
+mod macros;
+mod mouse;
 mod ocr;
 mod preview;
 mod settings;
@@ -132,11 +134,16 @@ fn main() {
         if let Err(e) = preview::run(args.get(i + 1).map(String::as_str).unwrap_or("preview")) { eprintln!("preview: {e}"); std::process::exit(1); }
         return;
     }
+    // glance.exe --mouse-diag <file>: mouse settings dump only, no window (read-only).
+    if let Some(i) = args.iter().position(|a| a == "--mouse-diag") {
+        let _ = std::fs::write(args.get(i + 1).map(String::as_str).unwrap_or("mouse-diag.txt"), glance_mouse::diag());
+        return;
+    }
     // glance.exe --diag: writes controller diagnostics to the Desktop and opens them (Glance may keep running).
     if args.iter().any(|a| a == "--diag") {
         let desktop = std::env::var("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")).unwrap_or_default();
         let file = desktop.join("glance-diag.txt");
-        let text = format!("Glance {}\r\n{}", env!("CARGO_PKG_VERSION"), glance_battery::probe().replace('\n', "\r\n"));
+        let text = format!("Glance {}\r\n{}\r\n\r\n== Mice ==\r\n{}", env!("CARGO_PKG_VERSION"), glance_battery::probe().replace('\n', "\r\n"), glance_mouse::diag().replace('\n', "\r\n"));
         if std::fs::write(&file, text).is_ok() { let _ = std::process::Command::new("notepad.exe").arg(&file).spawn(); }
         return;
     }
