@@ -85,6 +85,9 @@ pub fn read_light(k: &Keyboard) -> Result<Light, String> {
 }
 
 pub fn write_light(k: &Keyboard, l: &Light) -> Result<(), String> {
+    // Mode 13 (per-key picture) waits for the picture after LEDPARAM: sent alone, the 3098B stopped
+    // answering settings requests until it was plugged in again. Never sent.
+    if l.mode == 13 { return Err("the per-key effect is set in the Akko app".into()); }
     let d = open_coll(&k.path, k.feat_len).ok_or("cannot open the keyboard")?;
     // Mode 13 keeps the picture's own bytes; the other modes take rainbow (7) or fixed colour (8).
     let flags = if l.mode == 13 { l.flags } else if l.rainbow { 7 } else { 8 };

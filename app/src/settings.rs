@@ -29,8 +29,17 @@ const PAGES: [&str; 5] = ["General", "Panel & bar", "Devices", "Actions", "About
 const STAGE_COLORS: [u32; 8] = [0xE5484D, 0xF5A524, 0xF7D154, 0x46A758, 0x3E8EED, 0x8E4EC6, 0x72DDB5, 0xF1F3F6];
 const PEN_COLORS: [(u32, &str); 6] = [(0xE5484D, "Red"), (0xF5A524, "Orange"), (0xF7D154, "Yellow"), (0x46A758, "Green"), (0x3E8EED, "Blue"), (0x111111, "Black")];
 
+/// Default (and smallest) size of the window, in DIPs.
 const W: f32 = 760.0;
 const H: f32 = 540.0;
+/// Content column is never wider than this; a wider window centres it.
+const MAX_CW: f32 = 680.0;
+
+thread_local! {
+    /// Client size of the Settings window in DIPs, updated at each paint (the window can be resized).
+    static VIEW: Cell<(f32, f32)> = const { Cell::new((W, H)) };
+}
+fn view_h() -> f32 { VIEW.with(|v| v.get().1) }
 const NAV_W: f32 = 176.0;
 const ROW: f32 = 48.0;
 
@@ -133,6 +142,8 @@ pub struct Settings {
     /// Settings › Mouse: index into cfg.mice and the profile tab shown.
     pub mouse_sel: usize,
     pub mouse_tab: usize,
+    /// Placed and sized once; later opens keep the size and place the user gave it.
+    sized: bool,
     /// Settings › Devices: selected device tab, mouse button and its assignment tab (0 commands,
     /// 1 keys, 2 macro), and a key capture in progress (button, recording a macro).
     dev_sel: usize,
@@ -149,12 +160,12 @@ impl Settings {
     pub fn create(app: &App) -> Settings {
         let title = win::wide("Glance Settings");
         let hwnd = unsafe {
-            CreateWindowExW(WS_EX_APPWINDOW, win::CLASS, PCWSTR(title.as_ptr()), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            CreateWindowExW(WS_EX_APPWINDOW, win::CLASS, PCWSTR(title.as_ptr()), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(win::hinstance()), None).unwrap_or_default()
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -164,12 +175,13 @@ impl Settings {
 
     pub fn show(&mut self) {
         let hwnd = self.surface.hwnd;
-        if !win::is_visible(hwnd) {
+        if !win::is_visible(hwnd) && !self.sized {
+            self.sized = true;
             let (cx, cy) = win::cursor();
             let m = win::monitor_at(cx, cy);
             let s = m.dpi / 96.0;
             let mut rc = RECT { left: 0, top: 0, right: (W * s) as i32, bottom: (H * s) as i32 };
-            unsafe { let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, false, WS_EX_APPWINDOW, m.dpi as u32); }
+            unsafe { let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, m.dpi as u32); }
             // Small or high-DPI screens: never taller or wider than the work area (content scrolls).
             let (w, h) = ((rc.right - rc.left).min(m.work.right - m.work.left), (rc.bottom - rc.top).min(m.work.bottom - m.work.top));
             let x = (m.work.left + m.work.right - w) / 2;
@@ -429,9 +441,16 @@ fn paint(app: &mut App) {
     {
         let c = st.surface.canvas.as_mut().unwrap();
         c.begin(BG);
+        let (ww, hh) = {
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+            let k = win::dpi_of(hwnd) / 96.0;
+            ((rc.right as f32 / k).max(W * 0.5), (rc.bottom as f32 / k).max(H * 0.5))
+        };
+        VIEW.with(|v| v.set((ww, hh)));
         let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover };
         // Navigation
-        x.c.fill(R::new(0.0, 0.0, NAV_W, H), 0.0, 0x111419);
+        x.c.fill(R::new(0.0, 0.0, NAV_W, hh), 0.0, 0x111419);
         x.c.logo(28.0, 32.0, 22.0);
         x.c.text("Glance", R::new(46.0, 16.0, 120.0, 32.0), Font::Title, TEXT, Align::Left);
         for (i, name) in PAGES.iter().enumerate() {
@@ -445,8 +464,10 @@ fn paint(app: &mut App) {
 
         // Content
         let cx = NAV_W + 28.0;
-        let cw = W - NAV_W - 56.0;
-        let clip = R::new(NAV_W, 0.0, W - NAV_W, H);
+        let avail = ww - NAV_W - 56.0;
+        let cw = avail.min(MAX_CW);
+        let cx = NAV_W + 28.0 + ((avail - cw) / 2.0).max(0.0);
+        let clip = R::new(NAV_W, 0.0, ww - NAV_W, hh);
         x.c.push_clip(clip);
         let mut y = 22.0 - scroll;
         let start = y;
@@ -678,7 +699,7 @@ fn paint(app: &mut App) {
         if let Some(ov) = MENU.with(|m| m.borrow_mut().take()) { menu_hot = draw_menu(&mut x, ov); }
         x.c.pop_clip();
         if let Some((m, warn)) = &message {
-            let r = R::new(NAV_W + 20.0, H - 50.0, W - NAV_W - 40.0, 36.0);
+            let r = R::new(NAV_W + 20.0, hh - 50.0, ww - NAV_W - 40.0, 36.0);
             x.c.fill(r, 8.0, 0x23282F);
             x.c.stroke(r, 8.0, if *warn { ORANGE } else { MINT }, 1.0);
             x.c.text(m, r.inset(10.0), Font::Small, TEXT, Align::Left);
@@ -721,7 +742,15 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         WM_PAINT => { paint(app); Some(LRESULT(0)) }
         WM_RENAME_DONE => { finish_rename(app, wp.0 == 1); Some(LRESULT(0)) }
         WM_ERASEBKGND => Some(LRESULT(1)),
-        WM_SIZE => { st.surface.resize_canvas(); None }
+        WM_SIZE => { st.surface.resize_canvas(); win::invalidate(hwnd); None }
+        WM_GETMINMAXINFO => {
+            let k = win::dpi_of(hwnd) / 96.0;
+            let mut rc = RECT { left: 0, top: 0, right: (W * k) as i32, bottom: (H * 0.8 * k) as i32 };
+            unsafe { let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, win::dpi_of(hwnd) as u32); }
+            let mm = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+            mm.ptMinTrackSize = POINT { x: rc.right - rc.left, y: rc.bottom - rc.top };
+            Some(LRESULT(0))
+        }
         WM_DPICHANGED => {
             st.surface.canvas = None;
             let r = unsafe { &*(lp.0 as *const RECT) };
@@ -1361,7 +1390,7 @@ fn draw_menu(x: &mut Ctx, ov: MenuOverlay) -> Option<usize> {
     let h = PAD * 2.0 + ROW_H * rows as f32 + 9.0;
     // Under the button, or above it when the window ends first; right-aligned to the button.
     let gx = (ov.anchor.right() - gw - iw - 4.0).max(NAV_W + 8.0);
-    let gy = if ov.anchor.bottom() + 4.0 + h > H - 8.0 { ov.anchor.y - 4.0 - h } else { ov.anchor.bottom() + 4.0 };
+    let gy = if ov.anchor.bottom() + 4.0 + h > view_h() - 8.0 { ov.anchor.y - 4.0 - h } else { ov.anchor.bottom() + 4.0 };
     let left = R::new(gx, gy, gw, h);
     // A catch-all hit so clicks in the gaps do not reach what lies below.
     let catch = x.id(Cmd::MenuGroup(ov.group));
@@ -1400,7 +1429,7 @@ fn draw_menu(x: &mut Ctx, ov: MenuOverlay) -> Option<usize> {
     let g = hot_group.unwrap_or(ov.group).min(GROUPS.len() - 1);
     let items = GROUPS[g].1;
     let ih = PAD * 2.0 + ROW_H * items.len() as f32;
-    let iy = (rects[g].y - PAD).min(H - 8.0 - ih).max(gy);
+    let iy = (rects[g].y - PAD).min(view_h() - 8.0 - ih).max(gy);
     let right = R::new(gx + gw + 4.0, iy, iw, ih);
     x.c.fill(right.inset(-1.0), 10.0, 0x0B0D10);
     x.c.fill(right, 10.0, 0x1D2129);
@@ -1809,7 +1838,7 @@ pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mo
     end
 }
 
-const KBD_WRITE: bool = false;
+const KBD_WRITE: bool = true;
 
 /// Lighting of a keyboard tab: mode, brightness, speed, colour or rainbow. Returns the y below.
 fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut y: f32) -> f32 {
@@ -1821,8 +1850,7 @@ fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut 
         x.c.text("Lighting could not be read", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
         return y + ROW;
     };
-    // Writing is held back: after one lighting write the test keyboard stopped answering settings
-    // requests until it was plugged in again. Shown read-only until that is understood.
+    // Read-only view, kept for keyboards whose writes are not trusted yet.
     if !KBD_WRITE {
         let name = glance_mouse::akko::MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
         for (t, v) in [("Lighting", name), ("Brightness", format!("{} of 4", l.brightness)), ("Colour", if l.mode == 13 { "Set per key".into() } else if l.rainbow { "Rainbow".into() } else { format!("#{:06X}", l.color) })] {
@@ -1834,16 +1862,19 @@ fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut 
     }
     let key = k.kb.key.clone();
     let set = |f: &dyn Fn(&mut glance_mouse::akko::Light)| { let mut n = l; f(&mut n); Cmd::KbdLight(key.clone(), n) };
-    let i = MODES.iter().position(|(m, _)| *m == l.mode);
-    let name = i.map(|i| MODES[i].1.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
-    let prev = MODES[i.map(|i| (i + MODES.len() - 1) % MODES.len()).unwrap_or(0)].0;
-    let next = MODES[i.map(|i| (i + 1) % MODES.len()).unwrap_or(0)].0;
+    // The per-key picture (13) can only be shown, not chosen: it needs the picture sent with it.
+    let modes: Vec<(u8, &str)> = MODES.iter().copied().filter(|(m, _)| *m != 13).collect();
+    let name = MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
+    let i = modes.iter().position(|(m, _)| *m == l.mode);
+    let prev = match i { Some(i) => modes[(i + modes.len() - 1) % modes.len()].0, None => modes[modes.len() - 1].0 };
+    let next = match i { Some(i) => modes[(i + 1) % modes.len()].0, None => modes[0].0 };
     x.label(cx, y, 200.0, "Lighting", "");
     let sx = cx + cw - 222.0;
     x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, set(&|n| n.mode = prev), "Previous effect", true);
     x.c.text(&name, R::new(sx + 28.0, y, 166.0, ROW), Font::Label, TEXT, Align::Center);
     x.icon_button(R::new(sx + 194.0, y + 10.0, 28.0, 28.0), Icon::Up, set(&|n| n.mode = next), "Next effect", true);
     y += ROW;
+    if l.mode == 13 { return y; }
     x.label(cx, y, 200.0, "Brightness", "");
     let items: Vec<(String, Cmd, bool)> = (0..=4u8).map(|b| (b.to_string(), set(&|n| n.brightness = b), l.brightness == b)).collect();
     segments(x, cx + cw, y, &items);
