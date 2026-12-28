@@ -109,6 +109,10 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         imports: Vec::new(),
         keyboards: Vec::new(),
     };
+    render(&dir.join("toast-profile.png"), crate::views::TOAST_W, crate::views::TOAST_H, |c| {
+        let t = crate::views::Toast { kind: crate::views::ToastKind::Profile, title: "Profile 2".into(), line: "VXE R1 · valorant-win64-shipping".into() };
+        crate::views::draw_toast(c, &t, &mut Vec::new(), crate::ui::Id::None);
+    })?;
     for (name, view) in [("keyboard-colours", 0u8), ("keyboard-keys", 1), ("keyboard-leobog", 2)] {
         render(&dir.join(format!("{name}.png")), 584.0, 820.0, |c| { crate::settings::preview_keyboard(c, view); })?;
     }

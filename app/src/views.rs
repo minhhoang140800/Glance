@@ -381,7 +381,7 @@ pub const TOAST_W: f32 = 330.0;
 pub const TOAST_H: f32 = 68.0;
 
 #[derive(Clone, Debug)]
-pub enum ToastKind { LowBattery { device_icon: Icon }, Info, Warning }
+pub enum ToastKind { LowBattery { device_icon: Icon }, Info, Warning, /** A mouse switched profile. */ Profile }
 
 #[derive(Clone, Debug)]
 pub struct Toast { pub kind: ToastKind, pub title: String, pub line: String }
@@ -398,6 +398,7 @@ pub fn draw_toast(c: &mut Canvas, t: &Toast, hits: &mut Vec<Hit>, hover: Id) {
         }
         ToastKind::Info => c.icon(Icon::Check, 34.0, cy, 26.0, MINT),
         ToastKind::Warning => c.icon(Icon::Close, 34.0, cy, 22.0, ORANGE),
+        ToastKind::Profile => c.icon(Icon::Mouse, 34.0, cy, 26.0, MINT),
     }
     c.line(66.0, 14.0, 66.0, TOAST_H - 14.0, LINE, 1.0);
     c.text(&t.title, R::new(80.0, 10.0, TOAST_W - 130.0, 24.0), Font::Title, TEXT, Align::Left);

@@ -65,6 +65,8 @@ pub struct App {
     pub view: View,
     toast_data: Option<Toast>,
     pending_toasts: Vec<(Toast, Instant)>,
+    /// Profile each mouse was last shown in (a change pops a short notice).
+    profile_shown: std::collections::HashMap<String, usize>,
     tip_text: String,
     tip_owner: (HWND, Id),
     muted: bool,
@@ -151,6 +153,7 @@ pub fn run(shared: Arc<Shared>) {
         view: View::default(),
         toast_data: None,
         pending_toasts: Vec::new(),
+        profile_shown: Default::default(),
         tip_text: String::new(),
         tip_owner: (HWND::default(), Id::None),
         muted: actions::is_muted(),
@@ -697,15 +700,23 @@ impl App {
         let s = m.dpi / 96.0;
         let (w, h) = ((views::TOAST_W * s) as i32, (views::TOAST_H * s) as i32);
         let margin = (16.0 * s) as i32;
-        let x = m.work.right - w - margin;
+        let mut x = m.work.right - w - margin;
         let mut y = m.work.bottom - h - margin;
-        if self.cfg.bar_visible && win::is_visible(self.bar.hwnd) {
+        let bar_shown = self.cfg.bar_visible && win::is_visible(self.bar.hwnd);
+        if matches!(t.kind, ToastKind::Profile) && bar_shown {
+            // Beside the bar, on its screen: under it when it sits in the top half, else above it.
+            let br = win::window_rect(self.bar.hwnd);
+            let bm = win::monitor_info(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(self.bar.hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) });
+            let gap = (8.0 * bm.dpi / 96.0) as i32;
+            x = (br.right - w).clamp(bm.work.left + gap, bm.work.right - w - gap);
+            y = if (br.top + br.bottom) / 2 < (bm.work.top + bm.work.bottom) / 2 { br.bottom + gap } else { br.top - h - gap };
+        } else if bar_shown {
             let br = win::window_rect(self.bar.hwnd);
             if br.bottom > y && br.top < y + h && br.right > x && br.left < x + w { y = br.top - h - margin / 2; }
         }
         win::place(self.toast.hwnd, x, y, w, h, true, false);
         self.toast.resize_canvas();
-        let timeout_ms = if matches!(t.kind, ToastKind::LowBattery { .. }) { 10_000 } else { 2_000 };
+        let timeout_ms = match t.kind { ToastKind::LowBattery { .. } => 10_000, ToastKind::Profile => 1_500, _ => 2_000 };
         self.toast_data = Some(t);
         unsafe { let _ = ShowWindow(self.toast.hwnd, SW_SHOWNOACTIVATE); }
         win::invalidate(self.toast.hwnd);
@@ -1362,6 +1373,7 @@ impl App {
             .filter(|s| s.page == crate::settings::PAGE_MOUSE && win::is_visible(s.surface.hwnd))
             .and_then(|s| self.cfg.mice.get(s.mouse_sel).map(|m| (m.key.clone(), s.mouse_tab)));
         self.mice.sync(&self.cfg, stored);
+        self.profile_notice();
         let p = self.mice.bindings(&self.cfg);
         let pick = |b: crate::config::MButton| p.as_ref().map(|p| p.bind(b).clone()).filter(|x| !x.keys.trim().is_empty());
         use crate::config::MButton::*;
@@ -1371,6 +1383,29 @@ impl App {
         let onboard = self.mice.bindings_family(&self.cfg) == Some(glance_mouse::Family::Logitech);
         let soft = |b: crate::config::MButton| pick(b).filter(|x| !(onboard && crate::mouse::dpi_direct(x).is_some()));
         crate::macros::set(self.main, [(Middle, soft(Middle)), (Back, soft(Back)), (Forward, soft(Forward)), (Dpi, dpi)]);
+    }
+
+    /// A short notice near the bar when a mouse switches profile because another app came to the
+    /// front (not while its profiles are being edited in Settings, nor for the first profile seen).
+    fn profile_notice(&mut self) {
+        if self.mice.editing.is_some() { self.profile_shown.clear(); return; }
+        let mut changed = None;
+        for l in self.mice.snapshot().mice {
+            let key = l.mouse.key.clone();
+            if self.cfg.mouse(&key).is_none() || !self.cfg.controls(&key) { continue; }
+            let want = self.mice.wanted(&self.cfg, &key);
+            if let Some(old) = self.profile_shown.insert(key, want) { if old != want { changed = Some((l.mouse.name.clone(), want)); } }
+        }
+        let Some((name, p)) = changed else { return };
+        let app = if p == 0 { "Default".to_string() } else { self.mice.last_app.trim_end_matches(".exe").to_string() };
+        let t = Toast { kind: ToastKind::Profile, title: format!("Profile {}", p + 1), line: crate::config::short(&format!("{name} · {app}"), 40) };
+        // A low-battery notice stays; this one waits behind it. Anything else gives way, even over a game.
+        if matches!(self.toast_data.as_ref().map(|t| &t.kind), Some(ToastKind::LowBattery { .. })) {
+            self.pending_toasts.retain(|(q, _)| !matches!(q.kind, ToastKind::Profile));
+            self.pending_toasts.push((t, Instant::now()));
+        } else {
+            self.show_toast(t);
+        }
     }
 
     fn toggle_panel_hotkey(&mut self) {
