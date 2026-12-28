@@ -48,14 +48,31 @@ fn model(id: u32) -> Option<(&'static str, &'static str)> {
 
 fn ck(b: &mut [u8], n: usize) { let s: u32 = b[..n].iter().map(|v| *v as u32).sum(); b[n] = 0xFF - (s & 0xFF) as u8; }
 
+/// The yc500 control endpoint stalls when reports come too fast (sharkfin measured: 7 reports per
+/// 500 ms killed it after about 13; 7 per 3 s was fine) and only unplugging brings it back. Every
+/// report to an Akko keyboard therefore waits until 450 ms after the previous one.
+fn pace() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = *last {
+        let gap = std::time::Duration::from_millis(450);
+        let since = t.elapsed();
+        if since < gap { std::thread::sleep(gap - since); }
+    }
+    *last = Some(std::time::Instant::now());
+}
+
+fn set_report(d: &Dev, req: &[u8]) -> bool { pace(); d.set_feature(req) }
+fn get_report(d: &Dev) -> Option<Vec<u8>> { pace(); d.get_feature(0) }
+
 fn get(d: &Dev, op: u8) -> Result<Vec<u8>, String> {
     let mut req = vec![0u8; d.coll.feat_len as usize];
     req[1] = op;
     ck(&mut req[1..], 7);
-    if !d.set_feature(&req) { return Err("keyboard did not take the request".into()); }
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let r = d.get_feature(0).ok_or("keyboard did not answer")?;
-    // An unknown command answers with the previous reply: check the echo.
+    if !set_report(d, &req) { return Err("keyboard did not take the request".into()); }
+    // One read only (each report counts against the stall limit); an unknown or unfinished command
+    // answers with the previous reply, so the echo is checked.
+    let r = get_report(d).ok_or("keyboard did not answer")?;
     if r.get(1) != Some(&op) { return Err(format!("unexpected reply to {op:#04x}")); }
     Ok(r[1..].to_vec())
 }
@@ -84,7 +101,14 @@ pub fn read_light(k: &Keyboard) -> Result<Light, String> {
     Ok(Light { mode: r[1], speed: 6u8.saturating_sub(r[2]).clamp(1, 5), brightness: r[3].min(4), rainbow: flags == 7, color: u32::from_be_bytes([0, r[5], r[6], r[7]]), option: r[4] >> 4, flags })
 }
 
+/// Effects this keyboard takes from Glance. The 3098B (and boards like it) have 1..19; 13 is the
+/// per-key picture and is never sent alone; 20+ belong to other boards (sending one is not safe).
+pub fn modes(_k: &Keyboard) -> Vec<(u8, &'static str)> {
+    MODES.iter().copied().filter(|(m, _)| *m <= 19 && *m != 13).collect()
+}
+
 pub fn write_light(k: &Keyboard, l: &Light) -> Result<(), String> {
+    if !modes(k).iter().any(|(m, _)| *m == l.mode) { return Err(format!("effect {} is not offered on this keyboard", l.mode)); }
     // Mode 13 (per-key picture) waits for the picture after LEDPARAM: sent alone, the 3098B stopped
     // answering settings requests until it was plugged in again. Never sent.
     if l.mode == 13 { return Err("the per-key effect is set in the Akko app".into()); }
@@ -95,8 +119,7 @@ pub fn write_light(k: &Keyboard, l: &Light) -> Result<(), String> {
     let mut req = vec![0u8; d.coll.feat_len as usize];
     req[1..9].copy_from_slice(&[0x07, l.mode, 6 - l.speed.clamp(1, 5), l.brightness.min(4), (l.option << 4) | flags, r, g, b]);
     ck(&mut req[1..], 8);
-    if !d.set_feature(&req) { return Err("keyboard did not take the lighting".into()); }
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    if !set_report(&d, &req) { return Err("keyboard did not take the lighting".into()); }
     let back = read_light(k)?;
     if back.mode != l.mode || back.brightness != l.brightness.min(4) { return Err("keyboard kept its old lighting".into()); }
     Ok(())

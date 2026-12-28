@@ -45,7 +45,7 @@ enum Cmd {
     /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it.
     Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
     /// New lighting for keyboard `key`.
-    Light { key: String, light: glance_mouse::akko::Light },
+    Light { kb: glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light },
 }
 
 pub struct Mice {
@@ -128,7 +128,7 @@ impl Mice {
 
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
 
-    pub fn set_light(&self, key: &str, light: glance_mouse::akko::Light) { let _ = self.tx.send(Cmd::Light { key: key.to_string(), light }); }
+    pub fn set_light(&self, kb: &glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light) { let _ = self.tx.send(Cmd::Light { kb: kb.clone(), light }); }
 
     pub fn snapshot(&self) -> State { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -220,16 +220,21 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
         }
         match cmd {
             Some(Cmd::Scan) => { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
-            Some(Cmd::Light { key, light }) => {
-                let kb = state.lock().unwrap().keyboards.iter().find(|k| k.kb.key == key).map(|k| k.kb.clone());
-                if let Some(kb) = kb {
-                    let r = locked(|| glance_mouse::akko::write_light(&kb, &light).and_then(|_| glance_mouse::akko::read_light(&kb)));
-                    if let Err(e) = &r { crate::log(&format!("keyboard {}: lighting not set: {e}", kb.name)); }
-                    let mut st = state.lock().unwrap();
-                    if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb.key == key) { match r { Ok(l) => { k.light = Some(l); k.error = None; } Err(e) => k.error = Some(e) } }
-                    drop(st);
-                    post(main);
+            Some(Cmd::Light { kb, mut light }) => {
+                // Only the newest of a burst of clicks for this keyboard is sent.
+                while let Ok(next) = rx.try_recv() {
+                    match next { Cmd::Light { kb: k2, light: l2 } if k2 == kb => light = l2, other => pending.push(other) }
                 }
+                let r = locked(|| glance_mouse::akko::write_light(&kb, &light).and_then(|_| glance_mouse::akko::read_light(&kb)));
+                // On failure show what the keyboard really has (or keep the last confirmed state).
+                let shown = match &r { Ok(l) => Some(*l), Err(e) => { crate::log(&format!("keyboard {}: lighting not set: {e}", kb.name)); locked(|| glance_mouse::akko::read_light(&kb)).ok() } };
+                let mut st = state.lock().unwrap();
+                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) {
+                    if let Some(l) = shown { k.light = Some(l); }
+                    k.error = r.err();
+                }
+                drop(st);
+                post(main);
             }
             Some(Cmd::Apply { key, profile, s, store }) => {
                 let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());

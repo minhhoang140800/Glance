@@ -102,7 +102,7 @@ enum Cmd {
     BindTab(u8),
     BindMenu(MButton),
     MenuGroup(usize),
-    KbdLight(String, glance_mouse::akko::Light),
+    KbdLight(usize, glance_mouse::akko::Light),
     MenuPick(MButton, String),
     BindSet(MButton, String),
     BindRecord(MButton),
@@ -144,6 +144,7 @@ pub struct Settings {
     pub mouse_tab: usize,
     /// Placed and sized once; later opens keep the size and place the user gave it.
     sized: bool,
+    first_show: bool,
     /// Settings › Devices: selected device tab, mouse button and its assignment tab (0 commands,
     /// 1 keys, 2 macro), and a key capture in progress (button, recording a macro).
     dev_sel: usize,
@@ -165,7 +166,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, first_show: true, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -191,7 +192,10 @@ impl Settings {
         }
         self.autostart = crate::elevate::autostart_enabled();
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            // Keep the state the user gave it (maximized stays maximized); a minimized one comes back.
+            let how = if IsIconic(hwnd).as_bool() { SW_RESTORE } else if win::is_visible(hwnd) { SW_SHOWNA } else if self.first_show { SW_SHOWNORMAL } else { SW_SHOW };
+            self.first_show = false;
+            let _ = ShowWindow(hwnd, how);
             let _ = SetForegroundWindow(hwnd);
         }
         win::invalidate(hwnd);
@@ -463,7 +467,6 @@ fn paint(app: &mut App) {
         }
 
         // Content
-        let cx = NAV_W + 28.0;
         let avail = ww - NAV_W - 56.0;
         let cw = avail.min(MAX_CW);
         let cx = NAV_W + 28.0 + ((avail - cw) / 2.0).max(0.0);
@@ -577,7 +580,7 @@ fn paint(app: &mut App) {
                     let t = &tabs[sel];
                     tab_mouse = t.mouse;
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
-                    if let Some(k) = t.kbd.and_then(|k| mice.keyboards.get(k)) { y = paint_keyboard(&mut x, k, cx, cw, y); }
+                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { y = paint_keyboard(&mut x, ki, k, cx, cw, y); } }
                     if let Some(m) = t.mouse {
                         y += 8.0;
                         let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
@@ -742,7 +745,16 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         WM_PAINT => { paint(app); Some(LRESULT(0)) }
         WM_RENAME_DONE => { finish_rename(app, wp.0 == 1); Some(LRESULT(0)) }
         WM_ERASEBKGND => Some(LRESULT(1)),
-        WM_SIZE => { st.surface.resize_canvas(); win::invalidate(hwnd); None }
+        WM_SIZE => {
+            st.surface.resize_canvas();
+            // A taller window may not need the old scroll offset any more.
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+            let client_h = rc.bottom as f32 / (win::dpi_of(hwnd) / 96.0);
+            st.scroll = st.scroll.clamp(0.0, (st.content_h - client_h + 10.0).max(0.0));
+            win::invalidate(hwnd);
+            None
+        }
         WM_GETMINMAXINFO => {
             let k = win::dpi_of(hwnd) / 96.0;
             let mut rc = RECT { left: 0, top: 0, right: (W * k) as i32, bottom: (H * 0.8 * k) as i32 };
@@ -1087,10 +1099,9 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::InstallUpdate => { app.install_update(); changed = false; }
         Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
-        Cmd::KbdLight(key, l) => {
-            // Shown at once; the worker writes it and reads it back.
-            if let Ok(mut st) = app.mice.state.lock() { if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb.key == key) { k.light = Some(l); } }
-            app.mice.set_light(&key, l);
+        Cmd::KbdLight(i, l) => {
+            // The worker writes it, reads it back and the page shows what the keyboard confirmed.
+            if let Some(k) = app.mice.snapshot().keyboards.get(i) { app.mice.set_light(&k.kb, l); }
             changed = false;
         }
         Cmd::DevTab(ti, _) => {
@@ -1391,6 +1402,8 @@ fn draw_menu(x: &mut Ctx, ov: MenuOverlay) -> Option<usize> {
     // Under the button, or above it when the window ends first; right-aligned to the button.
     let gx = (ov.anchor.right() - gw - iw - 4.0).max(NAV_W + 8.0);
     let gy = if ov.anchor.bottom() + 4.0 + h > view_h() - 8.0 { ov.anchor.y - 4.0 - h } else { ov.anchor.bottom() + 4.0 };
+    // Never past the top or bottom of the window (the smallest window still fits the whole menu).
+    let gy = gy.min(view_h() - 8.0 - h).max(8.0);
     let left = R::new(gx, gy, gw, h);
     // A catch-all hit so clicks in the gaps do not reach what lies below.
     let catch = x.id(Cmd::MenuGroup(ov.group));
@@ -1841,7 +1854,7 @@ pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mo
 const KBD_WRITE: bool = true;
 
 /// Lighting of a keyboard tab: mode, brightness, speed, colour or rainbow. Returns the y below.
-fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut y: f32) -> f32 {
+fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut y: f32) -> f32 {
     use glance_mouse::akko::MODES;
     let line = match &k.error { Some(e) => format!("Cable · firmware {} · {}", k.kb.firmware, crate::config::short(e, 50)), None => format!("Cable · firmware {}", k.kb.firmware) };
     x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if k.error.is_some() { ORANGE } else { MUTED }, Align::Left);
@@ -1860,19 +1873,20 @@ fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut 
         }
         return y;
     }
-    let key = k.kb.key.clone();
-    let set = |f: &dyn Fn(&mut glance_mouse::akko::Light)| { let mut n = l; f(&mut n); Cmd::KbdLight(key.clone(), n) };
+    let set = |f: &dyn Fn(&mut glance_mouse::akko::Light)| { let mut n = l; f(&mut n); Cmd::KbdLight(ki, n) };
     // The per-key picture (13) can only be shown, not chosen: it needs the picture sent with it.
-    let modes: Vec<(u8, &str)> = MODES.iter().copied().filter(|(m, _)| *m != 13).collect();
+    let modes = glance_mouse::akko::modes(&k.kb);
     let name = MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
     let i = modes.iter().position(|(m, _)| *m == l.mode);
-    let prev = match i { Some(i) => modes[(i + modes.len() - 1) % modes.len()].0, None => modes[modes.len() - 1].0 };
-    let next = match i { Some(i) => modes[(i + 1) % modes.len()].0, None => modes[0].0 };
+    // No wrap-around: the ends stop.
+    let prev = match i { Some(i) => modes[i.saturating_sub(1)].0, None => modes[0].0 };
+    let next = match i { Some(i) => modes[(i + 1).min(modes.len() - 1)].0, None => modes[0].0 };
+    let (can_prev, can_next) = match i { Some(i) => (i > 0, i + 1 < modes.len()), None => (true, true) };
     x.label(cx, y, 200.0, "Lighting", "");
     let sx = cx + cw - 222.0;
-    x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, set(&|n| n.mode = prev), "Previous effect", true);
+    x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, set(&|n| n.mode = prev), "Previous effect", can_prev);
     x.c.text(&name, R::new(sx + 28.0, y, 166.0, ROW), Font::Label, TEXT, Align::Center);
-    x.icon_button(R::new(sx + 194.0, y + 10.0, 28.0, 28.0), Icon::Up, set(&|n| n.mode = next), "Next effect", true);
+    x.icon_button(R::new(sx + 194.0, y + 10.0, 28.0, 28.0), Icon::Up, set(&|n| n.mode = next), "Next effect", can_next);
     y += ROW;
     if l.mode == 13 { return y; }
     x.label(cx, y, 200.0, "Brightness", "");
