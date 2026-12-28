@@ -135,7 +135,11 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
     let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
     if extended(vk) { flags |= KEYEVENTF_EXTENDEDKEY; }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    // Games that read the keyboard directly (raw input / DirectInput: GTA V...) ignore keys sent
+    // as virtual-key codes; a scan code reaches them like a real key press.
+    // Print Screen and media keys stay virtual-key codes (their scan codes map to other keys).
+    let vk_field = if scan != 0 && !matches!(vk, 0x2C | 0xAD..=0xB3) { flags |= KEYEVENTF_SCANCODE; 0 } else { vk };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk_field), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
 fn send(inputs: &[INPUT]) { if !inputs.is_empty() { unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32); } } }

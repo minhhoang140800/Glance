@@ -191,7 +191,10 @@ impl Mice {
             let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         MAIN.store(main_raw, std::sync::atomic::Ordering::Relaxed);
-        Mice { tx, state, last_app: String::new(), recent: Vec::new(), editing: None }
+        // The app in front when Glance starts (after an update, often a game) counts at once.
+        let first = foreground_exe();
+        let last_app = if first == "glance.exe" { String::new() } else { first };
+        Mice { tx, state, last_app, recent: Vec::new(), editing: None }
     }
 
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }

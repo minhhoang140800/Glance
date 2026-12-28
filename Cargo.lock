@@ -54,7 +54,7 @@ checksum = "312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b"
 
 [[package]]
 name = "glance"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "glance-battery",
  "glance-capture",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "glance-battery"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "cc",
  "serde",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "glance-capture"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "qrcode",
  "rqrr",
@@ -88,21 +88,21 @@ dependencies = [
 
 [[package]]
 name = "glance-mouse"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "glance-sensors"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "glance-update"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "serde",
  "serde_json",

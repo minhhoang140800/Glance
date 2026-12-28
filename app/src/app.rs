@@ -1338,8 +1338,10 @@ impl App {
                     const SHELL: [&str; 6] = ["explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe", "lockapp.exe"];
                     if !SHELL.contains(&exe.as_str()) { self.mice.recent.retain(|e| *e != exe); self.mice.recent.insert(0, exe.clone()); self.mice.recent.truncate(6); }
                     self.mice.last_app = exe;
-                    self.apply_mouse(None);
                 }
+                // Also when only Glance's own window came or left the front: Settings rules only while
+                // it is the active window.
+                self.apply_mouse(None);
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -1370,7 +1372,7 @@ impl App {
     pub fn apply_mouse(&mut self, stored: Option<&str>) {
         // The profile tab open in Settings › Mouse is the one in use while Settings is shown.
         self.mice.editing = self.settings.as_ref()
-            .filter(|s| s.page == crate::settings::PAGE_MOUSE && win::is_visible(s.surface.hwnd))
+            .filter(|s| s.page == crate::settings::PAGE_MOUSE && win::is_visible(s.surface.hwnd) && unsafe { GetForegroundWindow() } == s.surface.hwnd)
             .and_then(|s| self.cfg.mice.get(s.mouse_sel).map(|m| (m.key.clone(), s.mouse_tab)));
         self.mice.sync(&self.cfg, stored);
         self.profile_notice();
