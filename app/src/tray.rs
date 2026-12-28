@@ -8,6 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const UID: u32 = 1;
+pub const CAPTURE_UID: u32 = 2;
 /// Device icons use ids from here up: two per device (glyph, percentage), derived from the device key
 /// so Windows keeps each icon's place and "show on taskbar" choice across restarts.
 pub const DEVICE_UID: u32 = 100;
@@ -70,14 +71,24 @@ impl Slot {
 #[derive(Clone, PartialEq, Debug)]
 pub struct TrayDevice { pub key: String, pub icon: crate::gfx::Icon, pub text: String, pub color: u32, pub tip: String }
 
-pub struct Tray { hwnd: HWND, main: Slot, devices: Vec<(String, Slot, Slot)> }
+pub struct Tray { hwnd: HWND, main: Slot, capture: Slot, devices: Vec<(String, Slot, Slot)> }
 
 impl Tray {
-    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, main: Slot::new(UID), devices: Vec::new() } }
+    pub fn new(hwnd: HWND) -> Tray { Tray { hwnd, main: Slot::new(UID), capture: Slot::new(CAPTURE_UID), devices: Vec::new() } }
 
     pub fn set(&mut self, face: &TrayFace, tip: &str) {
         let key = format!("{face:?}|{tip}|{}", crate::win::light_taskbar());
         self.main.set(self.hwnd, key, tip, || render(face));
+    }
+
+    pub fn set_capture(&mut self, on: bool) {
+        if !on {
+            self.capture.remove(self.hwnd);
+            return;
+        }
+        let light = crate::win::light_taskbar();
+        let key = format!("capture|{light}");
+        self.capture.set(self.hwnd, key, "Capture region", || render_capture(light));
     }
 
     /// Shows two icons per device in `list` (glyph, then percentage) and takes away the others.
@@ -112,12 +123,15 @@ impl Tray {
     pub fn readd(&mut self) {
         self.main.added = false;
         self.main.last_key.clear();
+        self.capture.added = false;
+        self.capture.last_key.clear();
         for (_, g, n) in &mut self.devices { for s in [g, n] { s.added = false; s.last_key.clear(); } }
     }
 
     pub fn remove(&mut self) {
         let hwnd = self.hwnd;
         self.main.remove(hwnd);
+        self.capture.remove(hwnd);
         for (_, g, n) in &mut self.devices { g.remove(hwnd); n.remove(hwnd); }
     }
 
@@ -129,6 +143,11 @@ impl Tray {
 }
 
 impl Drop for Tray { fn drop(&mut self) { self.remove(); } }
+
+fn render_capture(light: bool) -> HICON {
+    let fg = if light { 0x14171C } else { 0xFFFFFF };
+    glyph_icon(crate::gfx::Icon::Capture, fg)
+}
 
 fn tray_size() -> i32 { unsafe { GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi()) }.max(16) }
 

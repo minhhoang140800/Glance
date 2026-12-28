@@ -53,6 +53,7 @@ pub struct View {
     pub device_note: Option<String>,
     pub actions: Vec<ActionItem>,
     pub pinned: bool,
+    pub panel_visible: bool,
     pub update_dot: bool,
 }
 
@@ -222,9 +223,14 @@ pub fn draw_panel(c: &mut Canvas, v: &View, hits: &mut Vec<Hit>, hover: Id, focu
     // Header
     c.logo(PAD + 9.0, HEADER_H / 2.0 + 1.0, 22.0);
     c.text("Glance", R::new(PAD + 28.0, 0.0, 120.0, HEADER_H + 2.0), Font::Title, TEXT, Align::Left);
+    let collapse_btn = if v.panel_visible {
+        (Id::Collapse, Icon::Collapse, "Compact bar")
+    } else {
+        (Id::Close, Icon::Close, "Close")
+    };
     let btns = [
         (Id::Gear, Icon::Gear, "Settings"),
-        (Id::Collapse, Icon::Collapse, "Compact bar"),
+        collapse_btn,
         (Id::Pin, if v.pinned { Icon::PinFilled } else { Icon::Pin }, if v.pinned { "Unpin (close when clicking away)" } else { "Pin on top" }),
     ];
     let mut x = w - PAD - 28.0;

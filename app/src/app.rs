@@ -347,6 +347,7 @@ impl App {
             }
             v.actions.push(item);
         }
+        v.panel_visible = self.cfg.panel_visible;
         v.update_dot = matches!(*self.update.lock().unwrap(), UpdateState::Available(_));
         // Re-place only the window whose size really changed: moving a window under the cursor makes
         // Windows send WM_MOUSELEAVE, which would close an open tooltip on every value update.
@@ -392,6 +393,7 @@ impl App {
         }
         let face = TrayFace::Logo;
         self.tray.set(&face, &tip);
+        self.tray.set_capture(self.cfg.tray_capture);
     }
 
     fn evaluate_alerts(&mut self) {
@@ -882,6 +884,7 @@ impl App {
             match id {
                 Id::Pin => { self.cfg.pinned = !self.cfg.pinned; self.cfg.save(); self.refresh(false); }
                 Id::Collapse => { self.hide_panel(); self.show_bar(true); }
+                Id::Close => { self.hide_panel(); }
                 Id::Gear => { self.open_settings(None); }
                 Id::Action(i) => self.run_action(i as usize),
                 Id::Device(_) | Id::Metric(_) => { let o = self.tip_owner; if o.1 != id { self.schedule_tip(hwnd, id, true); } }
@@ -1263,18 +1266,26 @@ impl App {
             WM_APP_UPDATE => { self.update_changed(); Some(LRESULT(0)) }
             WM_TRAY => {
                 let ev = (lp.0 & 0xFFFF) as u32;
+                let uid = ((lp.0 >> 16) & 0xFFFF) as u32;
                 match ev {
                     // Version 4 icons send NIN_SELECT for a left click (raw button messages too: ignored).
-                    NIN_KEYSELECT_ => self.toggle_panel(),
+                    NIN_KEYSELECT_ => {
+                        if uid == crate::tray::CAPTURE_UID { self.start_capture(false); }
+                        else { self.toggle_panel(); }
+                    }
                     NIN_SELECT_ => {
-                        // The second click of a double click on the tray icon also reports a select: ignore it.
-                        if self.last_dbl.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64) { self.click_toggle(); }
+                        if uid == crate::tray::CAPTURE_UID {
+                            self.start_capture(false);
+                        } else if self.last_dbl.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64) {
+                            self.click_toggle();
+                        }
                     }
                     WM_LBUTTONDBLCLK => {
-                        // HIWORD = icon id: a device icon opens the Devices page.
-                        let uid = ((lp.0 >> 16) & 0xFFFF) as u32;
-                        self.double_click(if uid >= crate::tray::DEVICE_UID { crate::settings::PAGE_DEVICES } else { crate::settings::PAGE_GENERAL });
-                        self.last_dbl = Instant::now();
+                        if uid != crate::tray::CAPTURE_UID {
+                            // HIWORD = icon id: a device icon opens the Devices page.
+                            self.double_click(if uid >= crate::tray::DEVICE_UID { crate::settings::PAGE_DEVICES } else { crate::settings::PAGE_GENERAL });
+                            self.last_dbl = Instant::now();
+                        }
                     }
                     WM_CONTEXTMENU => self.tray_menu(),
                     _ => {}

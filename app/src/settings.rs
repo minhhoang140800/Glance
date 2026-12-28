@@ -50,8 +50,10 @@ enum Cmd {
     MetricPanel(usize),
     MetricBar(usize),
     MetricMove(usize, bool),
+    TogglePanel,
     ToggleBar,
     TogglePin,
+    ToggleTrayCapture,
     DevPanel(usize),
     DevBar(usize),
     DevThreshold(usize, i32),
@@ -437,9 +439,15 @@ fn paint(app: &mut App) {
                 x.label(cx, y, cw - 60.0, "Hide the bar when an app is full screen", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.hide_on_fullscreen, Cmd::FullscreenHide, "");
                 y += ROW;
+                x.label(cx, y, cw - 60.0, "Screenshot icon on taskbar", "");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.tray_capture, Cmd::ToggleTrayCapture, "");
+                y += ROW;
             }
             PAGE_PANEL => {
                 x.heading(cx, y, "Panel & bar"); y += 44.0;
+                x.label(cx, y, cw - 60.0, "Show panel", "");
+                x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.panel_visible, Cmd::TogglePanel, "");
+                y += ROW;
                 x.label(cx, y, cw - 60.0, "Show compact bar", "");
                 x.toggle(cx + cw - 40.0, y + ROW / 2.0, cfg.bar_visible, Cmd::ToggleBar, "");
                 y += ROW;
@@ -877,7 +885,9 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::MetricPanel(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.panel = !m.panel; } }
         Cmd::MetricBar(i) => { if let Some(m) = app.cfg.metrics.get_mut(i) { m.bar = !m.bar; } }
         Cmd::MetricMove(i, up) => swap(&mut app.cfg.metrics, i, up),
+        Cmd::TogglePanel => { app.cfg.panel_visible = !app.cfg.panel_visible; if app.cfg.panel_visible { app.show_panel(); } else { app.hide_panel(); } }
         Cmd::ToggleBar => { let on = !app.cfg.bar_visible; app.show_bar(on); }
+        Cmd::ToggleTrayCapture => { app.cfg.tray_capture = !app.cfg.tray_capture; app.tray.set_capture(app.cfg.tray_capture); }
         Cmd::TogglePin => app.cfg.pinned = !app.cfg.pinned,
         Cmd::DevPanel(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.panel = !d.panel; } }
         Cmd::DevBar(i) => { if let Some(d) = app.cfg.devices.get_mut(i) { d.bar = !d.bar; } }

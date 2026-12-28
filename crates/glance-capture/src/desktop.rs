@@ -45,7 +45,7 @@ pub fn freeze() -> std::result::Result<Vec<Desktop>, String> {
 
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
     let mut devices: HashMap<u32, (ID3D11Device, ID3D11DeviceContext)> = HashMap::new();
-    monitors
+    let captured = monitors
         .into_iter()
         .map(|(monitor, bounds)| {
             let duplicated = factory
@@ -58,7 +58,43 @@ pub fn freeze() -> std::result::Result<Vec<Desktop>, String> {
             };
             Ok(Desktop { bounds, pixels })
         })
-        .collect()
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    Ok(vec![combine(captured)])
+}
+
+/// Stitches all captured monitors into one virtual-desktop surface so region selection can span monitors.
+fn combine(mut desktops: Vec<Desktop>) -> Desktop {
+    if desktops.len() == 1 {
+        return desktops.pop().unwrap();
+    }
+    let min_x = desktops.iter().map(|d| d.bounds.left).min().unwrap_or(0);
+    let min_y = desktops.iter().map(|d| d.bounds.top).min().unwrap_or(0);
+    let max_x = desktops.iter().map(|d| d.bounds.right).max().unwrap_or(0);
+    let max_y = desktops.iter().map(|d| d.bounds.bottom).max().unwrap_or(0);
+    let total_w = (max_x - min_x).max(1) as usize;
+    let total_h = (max_y - min_y).max(1) as usize;
+    let mut pixels = vec![0u8; total_w * total_h * 4];
+    make_opaque(&mut pixels);
+    let dst_stride = total_w * 4;
+    for d in desktops {
+        let ox = (d.bounds.left - min_x).max(0) as usize;
+        let oy = (d.bounds.top - min_y).max(0) as usize;
+        let w = d.bounds.width().max(0) as usize;
+        let h = d.bounds.height().max(0) as usize;
+        let src_stride = w * 4;
+        for y in 0..h {
+            let src_start = y * src_stride;
+            let dst_start = (oy + y) * dst_stride + ox * 4;
+            if src_start + src_stride <= d.pixels.len() && dst_start + src_stride <= pixels.len() {
+                pixels[dst_start..dst_start + src_stride]
+                    .copy_from_slice(&d.pixels[src_start..src_start + src_stride]);
+            }
+        }
+    }
+    Desktop {
+        bounds: Rect::new(min_x, min_y, max_x, max_y),
+        pixels,
+    }
 }
 
 unsafe extern "system" fn collect(
