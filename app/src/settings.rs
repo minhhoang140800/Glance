@@ -127,11 +127,22 @@ enum Cmd {
     /// Glance sets this mouse / keyboard (key) or leaves it to its own app.
     DevControl(String),
     MouseRescan,
+    /// Controller (key): button slot -> previous / next choice.
+    PadMap(String, u8, i32),
+    PadTurbo(String, u8),
+    PadTurboSpeed(String, u8),
+    /// Macro index: back button -> previous / next, on / off, edit its steps.
+    PadMacroKey(String, usize, i32),
+    PadMacroOn(String, usize),
+    PadMacroEdit(String, usize),
+    PadSave(String),
+    PadUndo(String),
+    PadRead(String),
 }
 
 /// What the one-line field is editing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Field { Device, Dpi(usize) }
+enum Field { Device, Dpi(usize), PadMacro(usize, usize) }
 
 struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
 
@@ -286,7 +297,7 @@ impl Settings {
         let face = win::wide("Segoe UI");
         let font = unsafe { CreateFontW(-((13.0 * s) as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (VARIABLE_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(face.as_ptr())) };
         unsafe {
-            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(60)), None);
+            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(if matches!(field, Field::PadMacro(..)) { 1500 } else { 60 })), None);
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             let _ = SetWindowTheme(edit, w!("DarkMode_CFD"), PCWSTR::null());
             let _ = SetFocus(Some(edit));
@@ -608,6 +619,7 @@ fn paint(app: &mut App) {
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
                     tab_kbd = t.kbd;
                     if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&k.pending), ..kv }, cx, cw, y, cfg.controls(&k.kb.key)); } }
+                    if let Some(pi) = t.pad { if let Some(p) = mice.pads.get(pi) { y = paint_pad(&mut x, pi, p, cfg.controls(&p.pad.key), field_open, cx, cw, y, &mut rename_rect, crate::mouse::pad_app_running()); } }
                     if let Some(m) = t.mouse {
                         y += 8.0;
                         let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
@@ -1184,6 +1196,10 @@ fn run(app: &mut App, cmd: Cmd) {
             run_mouse(app, c);
             changed = false;
         }
+        c @ (Cmd::PadMap(..) | Cmd::PadTurbo(..) | Cmd::PadTurboSpeed(..) | Cmd::PadMacroKey(..) | Cmd::PadMacroOn(..) | Cmd::PadMacroEdit(..) | Cmd::PadSave(_) | Cmd::PadUndo(_) | Cmd::PadRead(_)) => {
+            run_pad(app, c);
+            changed = false;
+        }
     }
     if matches!(cmd_kind, ListEdit::Yes) {
         if let Some(s) = app.settings.as_mut() { s.close_editor(); s.close_rename(); s.surface.focus = None; }
@@ -1228,6 +1244,11 @@ fn finish_rename(app: &mut App, keep: bool) {
     let Some(r) = s.rename.as_ref() else { return };
     let (index, text, field) = (r.index, edit_text(r.edit).trim().to_string(), r.field);
     s.close_rename();
+    if let Field::PadMacro(pi, mi) = field {
+        if keep { finish_pad_macro(app, pi, mi, &text); }
+        if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+        return;
+    }
     if field != Field::Device {
         if keep { finish_mouse_field(app, field, &text); }
         if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
@@ -1701,7 +1722,7 @@ fn bind_key(app: &mut App, b: MButton, combo: String, record: bool) {
 }
 
 /// One tab per device on Settings › Devices: a battery device, a configurable mouse, or both.
-struct DevTabInfo { name: String, icon: Icon, sub: String, dev: Option<usize>, mouse: Option<usize>, kbd: Option<usize> }
+struct DevTabInfo { name: String, icon: Icon, sub: String, dev: Option<usize>, mouse: Option<usize>, kbd: Option<usize>, pad: Option<usize> }
 
 /// Model word of a mouse name ("G304", "R1"): the first word with a digit.
 fn model_word(name: &str) -> Option<String> {
@@ -1710,6 +1731,7 @@ fn model_word(name: &str) -> Option<String> {
 
 fn device_tabs(cfg: &crate::config::Config, snap: &crate::state::Snapshot, mice: &crate::mouse::State) -> Vec<DevTabInfo> {
     let mut used = vec![false; cfg.mice.len()];
+    let mut pad_used = false;
     let mut out = Vec::new();
     for (i, d) in cfg.devices.iter().enumerate() {
         let name = d.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| if d.name.is_empty() { d.key.clone() } else { d.name.clone() });
@@ -1719,14 +1741,20 @@ fn device_tabs(cfg: &crate::config::Config, snap: &crate::state::Snapshot, mice:
         } else { None };
         if let Some(mi) = mouse { used[mi] = true; }
         let sub = match snap.devices.iter().find(|v| v.key == d.key) { Some(v) => views::device_item(v, d.threshold).value, None => "—".into() };
-        out.push(DevTabInfo { name, icon: Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), sub, dev: Some(i), mouse, kbd: None });
+        // The BIGBIG WON battery entry (dongle) carries the controller's settings.
+        let pad = if d.key.starts_with("bigbigwon") && !mice.pads.is_empty() && !pad_used { pad_used = true; Some(0) } else { None };
+        out.push(DevTabInfo { name, icon: Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), sub, dev: Some(i), mouse, kbd: None, pad });
     }
     for (mi, m) in cfg.mice.iter().enumerate() {
-        if !used[mi] { out.push(DevTabInfo { name: m.name.clone(), icon: Icon::Mouse, sub: "Settings".into(), dev: None, mouse: Some(mi), kbd: None }); }
+        if !used[mi] { out.push(DevTabInfo { name: m.name.clone(), icon: Icon::Mouse, sub: "Settings".into(), dev: None, mouse: Some(mi), kbd: None, pad: None }); }
     }
     // Wired keyboards have no battery: they only come from the lighting scan.
     for (ki, k) in mice.keyboards.iter().enumerate() {
-        out.push(DevTabInfo { name: k.kb.name.clone(), icon: Icon::Keyboard, sub: "Cable".into(), dev: None, mouse: None, kbd: Some(ki) });
+        out.push(DevTabInfo { name: k.kb.name.clone(), icon: Icon::Keyboard, sub: "Cable".into(), dev: None, mouse: None, kbd: Some(ki), pad: None });
+    }
+    for (pi, p) in mice.pads.iter().enumerate() {
+        if pi == 0 && pad_used { continue; }
+        out.push(DevTabInfo { name: p.pad.name.clone(), icon: Icon::Gamepad, sub: "Settings".into(), dev: None, mouse: None, kbd: None, pad: Some(pi) });
     }
     out
 }
@@ -1914,7 +1942,7 @@ fn finish_mouse_field(app: &mut App, field: Field, text: &str) {
             let v = ((v.clamp(lo, hi) + step / 2) / step * step).clamp(lo, hi);
             if let Some(d) = app.cfg.mice[m].profiles[t].dpi.get_mut(i) { *d = v; }
         }
-        Field::Device => return,
+        Field::Device | Field::PadMacro(..) => return,
     }
     mouse_saved(app, m);
 }
@@ -2261,4 +2289,209 @@ pub fn preview_keyboard(c: &mut Canvas, view: u8) -> f32 {
     let v = KbdView { view, fn_layer: false, slot: if view >= 1 { Some(if view == 2 { 9 } else { 8 }) } else { None }, brush: STAGE_COLORS[6], capture: false, pending: Some(&pending) };
     let cw = W - NAV_W - 56.0;
     paint_keyboard(&mut x, 0, &k, Some(&kc), v, 28.0, cw, 22.0, true)
+}
+
+// ---------------------------------------------------------------- controllers (BIGBIG WON)
+
+use glance_mouse::bigbig::{self as pad, Map as PadMap};
+
+/// Choices offered for a button: its default, any controller button except itself, off.
+fn pad_choices(slot: u8) -> Vec<PadMap> {
+    let mut v = vec![PadMap::Default];
+    v.extend(pad::SLOTS.iter().filter(|(s, _)| *s < 23 && *s != slot).map(|(s, _)| PadMap::Button(*s)));
+    v.push(PadMap::Off);
+    v
+}
+
+fn pad_map_label(c: &pad::Config, slot: u8, m: PadMap) -> String {
+    match m {
+        PadMap::Default if slot >= 23 => match c.macros.iter().position(|x| x.enabled && x.run_key == slot && !x.steps.is_empty()) { Some(i) => format!("Macro {}", i + 1), None => "Nothing".into() },
+        PadMap::Default => "Default".into(),
+        PadMap::Button(t) => pad::slot_name(t),
+        PadMap::Off => "Off".into(),
+        PadMap::Keyboard(..) => "Key".into(),
+        PadMap::Other(_) => "Custom".into(),
+    }
+}
+
+/// Back buttons a macro can be put on (M1..M4), then none.
+const PAD_RUN_KEYS: [u8; 5] = [23, 24, 25, 26, pad::UNBOUND];
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pad(x: &mut Ctx, pi: usize, p: &crate::mouse::PadLive, on: bool, field: Option<Field>, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>, app_running: bool) -> f32 {
+    let key = p.pad.key.clone();
+    let link = if p.pad.cable { "Cable" } else { "2.4 GHz receiver" };
+    let (line, warn) = match (&p.busy, &p.error) {
+        (Some(b), _) => (format!("{link} · {b}"), false),
+        (None, Some(e)) => (format!("{link} · {}", crate::config::short(e, 70)), true),
+        _ => (format!("{link} · settings stored in the controller"), false),
+    };
+    x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if warn { ORANGE } else if p.busy.is_some() { MINT } else { MUTED }, Align::Left);
+    y += 30.0;
+    x.label(cx, y, cw - 60.0, "Glance sets this controller", if on { "Button map, turbo and macros" } else { "Off: BIGBIG WON Assistants sets it" });
+    x.toggle(cx + cw - 40.0, y + ROW / 2.0, on, Cmd::DevControl(key.clone()), "");
+    y += ROW + 4.0;
+    if !on { return y; }
+    let Some(now) = &p.now else {
+        x.label(cx, y, cw - 140.0, "Settings not read yet", "The controller must be switched on");
+        x.button(R::new(cx + cw - 120.0, y + 9.0, 120.0, 30.0), "Read", Cmd::PadRead(key), false, "");
+        return y + ROW;
+    };
+    if !now.editable() {
+        x.label(cx, y, cw, "This controller's settings layout is not supported yet", &format!("{} bytes", now.profile.len()));
+        return y + ROW;
+    }
+    let c = p.edit.as_ref().unwrap_or(now);
+    if app_running {
+        x.c.text("BIGBIG WON Assistants is open: quit it before saving here (it writes its own copy back).", R::new(cx, y, cw, 22.0), Font::Small, ORANGE, Align::Left);
+        y += 28.0;
+    }
+    let row = |x: &mut Ctx, slot: u8, rx: f32, y: f32, w: f32, turbo: bool| {
+        let m = c.map(slot);
+        let choices = pad_choices(slot);
+        let i = choices.iter().position(|v| *v == m);
+        let changed = p.edit.is_some() && now.map(slot) != m;
+        x.c.text(&pad::slot_name(slot), R::new(rx, y, 56.0, ROW), Font::Label, if changed { MINT } else { TEXT }, Align::Left);
+        if turbo {
+            let t = c.turbo() & (1 << slot) != 0;
+            x.check(rx + 56.0, y + ROW / 2.0, t, Cmd::PadTurbo(key.clone(), slot), "Turbo: repeats while held");
+            if t { x.c.text("T", R::new(rx + 78.0, y, 14.0, ROW), Font::Small, MINT, Align::Left); }
+        }
+        stepper(x, rx + w, y, &pad_map_label(c, slot, m), Cmd::PadMap(key.clone(), slot, -1), Cmd::PadMap(key.clone(), slot, 1), i.map(|i| i > 0).unwrap_or(true), i.map(|i| i + 1 < choices.len()).unwrap_or(true));
+    };
+    // Back buttons first: what they send, or the macro they play.
+    x.heading(cx, y, "Back buttons");
+    y += 34.0;
+    let half = (cw - 24.0) / 2.0;
+    for (n, slot) in [23u8, 24, 25, 26].into_iter().enumerate() {
+        let (rx, ry) = (cx + (n % 2) as f32 * (half + 24.0), y + (n / 2) as f32 * ROW);
+        row(x, slot, rx, ry, half, false);
+    }
+    y += 2.0 * ROW + 6.0;
+    x.divider(cx, y, cw); y += 10.0;
+    x.heading(cx, y, "Buttons");
+    x.c.text("Tick = turbo", R::new(cx + cw - 200.0, y, 200.0, 30.0), Font::Small, MUTED, Align::Right);
+    y += 34.0;
+    let main: Vec<u8> = pad::SLOTS.iter().map(|s| s.0).filter(|s| *s < 23).collect();
+    for (n, slot) in main.iter().enumerate() {
+        let (rx, ry) = (cx + (n % 2) as f32 * (half + 24.0), y + (n / 2) as f32 * ROW);
+        row(x, *slot, rx, ry, half, true);
+    }
+    y += ((main.len() + 1) / 2) as f32 * ROW + 4.0;
+    x.label(cx, y, 200.0, "Turbo speed", "presses per second");
+    let sp = c.turbo_speed();
+    let items: Vec<(String, Cmd, bool)> = [(0u8, "5"), (1, "10"), (2, "20")].iter().map(|(v, t)| (t.to_string(), Cmd::PadTurboSpeed(key.clone(), *v), sp == *v)).collect();
+    segments(x, cx + cw, y, &items);
+    y += ROW + 4.0;
+    x.divider(cx, y, cw); y += 10.0;
+    x.heading(cx, y, "Macros");
+    y += 34.0;
+    for (mi, m) in c.macros.iter().enumerate() {
+        let card = R::new(cx, y, cw, 64.0);
+        x.c.fill(card, 9.0, CARD);
+        let changed = p.edit.is_some() && now.macros.get(mi) != Some(m);
+        x.c.text(&format!("Macro {}", mi + 1), R::new(cx + 12.0, y + 6.0, 90.0, 24.0), Font::Label, if changed { MINT } else { TEXT }, Align::Left);
+        let text = pad::steps_text(&m.steps);
+        let tr = R::new(cx + 12.0, y + 32.0, cw - 24.0, 26.0);
+        if field == Some(Field::PadMacro(pi, mi)) {
+            x.c.fill(tr, 6.0, 0x0E0F14);
+            x.c.stroke(tr, 6.0, MINT, 1.0);
+            *field_rect = Some(R::new(tr.x + 6.0, tr.y + 2.0, tr.w - 12.0, tr.h - 4.0));
+        } else {
+            let shown = match &text { Some(t) if !t.is_empty() => t.clone(), Some(_) => "Empty: click to type steps, e.g. A 100, 50, B 100".into(), None => "Recorded with stick moves (kept as it is)".into() };
+            if text.is_some() {
+                let id = x.id(Cmd::PadMacroEdit(key.clone(), mi));
+                if x.hot(id) { x.c.fill(tr, 6.0, CARD_HOVER); }
+                x.hits.push(Hit { id, r: tr, tip: "Steps: button(s) and ms, a bare number is a pause. Enter to keep".into(), focusable: true });
+            }
+            x.c.text(&crate::config::short(&shown, 80), R::new(tr.x + 6.0, tr.y, tr.w - 12.0, tr.h), Font::Small, if m.steps.is_empty() { MUTED } else { TEXT }, Align::Left);
+        }
+        // Back button it plays on, and on / off.
+        let ki = PAD_RUN_KEYS.iter().position(|k| *k == m.run_key);
+        let kl = if m.run_key == pad::UNBOUND { "None".to_string() } else { pad::slot_name(m.run_key) };
+        let sx = cx + cw - 190.0;
+        x.c.text("plays on", R::new(sx - 74.0, y + 2.0, 70.0, 30.0), Font::Small, MUTED, Align::Right);
+        x.icon_button(R::new(sx, y + 4.0, 26.0, 26.0), Icon::Down, Cmd::PadMacroKey(key.clone(), mi, -1), "", ki.map(|i| i > 0).unwrap_or(true));
+        x.c.text(&kl, R::new(sx + 26.0, y + 2.0, 54.0, 30.0), Font::Label, TEXT, Align::Center);
+        x.icon_button(R::new(sx + 80.0, y + 4.0, 26.0, 26.0), Icon::Up, Cmd::PadMacroKey(key.clone(), mi, 1), "", ki.map(|i| i + 1 < PAD_RUN_KEYS.len()).unwrap_or(true));
+        x.toggle(cx + cw - 52.0, y + 17.0, m.enabled, Cmd::PadMacroOn(key.clone(), mi), "Macro on / off");
+        y += 72.0;
+    }
+    x.c.text("A back button plays its macro when it is set to Nothing / Macro.", R::new(cx, y, cw, 20.0), Font::Small, MUTED, Align::Left);
+    y += 28.0;
+    let dirty = p.changed();
+    let busy = p.busy.is_some();
+    if dirty && !busy { x.button(R::new(cx + cw - 170.0, y, 170.0, 32.0), "Save to controller", Cmd::PadSave(key.clone()), true, ""); }
+    if dirty && !busy { x.button(R::new(cx + cw - 270.0, y, 90.0, 32.0), "Undo", Cmd::PadUndo(key.clone()), false, "Back to what the controller has"); }
+    if !busy { x.button(R::new(cx, y, 120.0, 32.0), "Read again", Cmd::PadRead(key.clone()), false, "Read the controller's settings again"); }
+    y + 44.0
+}
+
+fn pad_live(app: &App, key: &str) -> Option<crate::mouse::PadLive> { app.mice.snapshot().pads.into_iter().find(|p| p.pad.key == key) }
+
+fn run_pad(app: &mut App, cmd: Cmd) {
+    let hwnd = match app.settings.as_ref() { Some(s) => s.surface.hwnd, None => return };
+    match cmd {
+        Cmd::PadMap(key, slot, dir) => app.mice.pad_edit(&key, |c| {
+            let ch = pad_choices(slot);
+            let i = ch.iter().position(|v| *v == c.map(slot));
+            let n = match i { Some(i) => (i as i32 + dir).clamp(0, ch.len() as i32 - 1) as usize, None => 0 };
+            c.set_map(slot, ch[n]);
+        }),
+        Cmd::PadTurbo(key, slot) => app.mice.pad_edit(&key, |c| { let t = c.turbo() ^ (1 << slot); c.set_turbo(t); }),
+        Cmd::PadTurboSpeed(key, v) => app.mice.pad_edit(&key, |c| c.set_turbo_speed(v)),
+        Cmd::PadMacroKey(key, mi, dir) => app.mice.pad_edit(&key, |c| {
+            if let Some(m) = c.macros.get_mut(mi) {
+                let i = PAD_RUN_KEYS.iter().position(|k| *k == m.run_key);
+                let n = match i { Some(i) => (i as i32 + dir).clamp(0, PAD_RUN_KEYS.len() as i32 - 1) as usize, None => 0 };
+                m.run_key = PAD_RUN_KEYS[n];
+            }
+        }),
+        Cmd::PadMacroOn(key, mi) => app.mice.pad_edit(&key, |c| { if let Some(m) = c.macros.get_mut(mi) { m.enabled = !m.enabled; } }),
+        Cmd::PadMacroEdit(key, mi) => {
+            let st = app.mice.snapshot();
+            let Some(pi) = st.pads.iter().position(|p| p.pad.key == key) else { return };
+            let p = &st.pads[pi];
+            let text = p.edit.as_ref().or(p.now.as_ref()).and_then(|c| c.macros.get(mi)).and_then(|m| pad::steps_text(&m.steps)).unwrap_or_default();
+            if let Some(s) = app.settings.as_mut() { s.open_field(Field::PadMacro(pi, mi), pi, &text); }
+        }
+        Cmd::PadSave(key) => {
+            let Some(p) = pad_live(app, &key) else { return };
+            if let (Some(now), Some(want)) = (p.now.clone(), p.edit.clone()) { app.mice.pad_save(&key, now, want); }
+        }
+        Cmd::PadUndo(key) => app.mice.pad_undo(&key),
+        Cmd::PadRead(key) => app.mice.pad_read(&key),
+        _ => {}
+    }
+    win::invalidate(hwnd);
+}
+
+fn finish_pad_macro(app: &mut App, pi: usize, mi: usize, text: &str) {
+    let Some(key) = app.mice.snapshot().pads.get(pi).map(|p| p.pad.key.clone()) else { return };
+    match pad::parse_steps(text) {
+        Ok(steps) => app.mice.pad_edit(&key, |c| {
+            if let Some(m) = c.macros.get_mut(mi) {
+                if m.steps != steps {
+                    // A new macro gets the header the official tool writes, and is switched on.
+                    if m.steps.is_empty() && !steps.is_empty() { m.p9 = 0x0C; m.enabled = true; }
+                    m.steps = steps;
+                }
+            }
+        }),
+        Err(e) => set_message(app, e, true),
+    }
+}
+
+/// `--preview`: the controller tab (sample Gale Hall with a macro on M1).
+pub fn preview_pad(c: &mut Canvas) -> f32 {
+    let mut hits = Vec::new();
+    let mut cmds = Vec::new();
+    let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover: Id::None };
+    let (pad, now) = pad::demo();
+    let mut edit = now.clone();
+    edit.set_map(25, PadMap::Button(0));
+    let p = crate::mouse::PadLive { pad, now: Some(now), edit: Some(edit), busy: None, error: None };
+    let cw = W - NAV_W - 56.0;
+    let mut fr = None;
+    paint_pad(&mut x, 0, &p, true, None, 28.0, cw, 22.0, &mut fr, true)
 }

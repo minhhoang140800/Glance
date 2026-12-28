@@ -31,6 +31,23 @@ pub struct State {
     pub imports: Vec<(String, String, Vec<glance_mouse::Settings>)>,
     /// Keyboards whose lighting Glance sets, with what they show now.
     pub keyboards: Vec<KbdLive>,
+    /// BIGBIG WON controllers: settings as read and as being edited.
+    pub pads: Vec<PadLive>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PadLive {
+    pub pad: glance_mouse::bigbig::Pad,
+    /// As read from the controller (None until read).
+    pub now: Option<glance_mouse::bigbig::Config>,
+    /// Edited in Settings, sent with "Save to controller".
+    pub edit: Option<glance_mouse::bigbig::Config>,
+    pub busy: Option<String>,
+    pub error: Option<String>,
+}
+
+impl PadLive {
+    pub fn changed(&self) -> bool { self.edit.is_some() && self.edit != self.now }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +101,8 @@ enum Cmd {
     KbdLoad { kb: glance_mouse::akko::Keyboard },
     KbdSave { kb: glance_mouse::akko::Keyboard, base: Option<Vec<glance_mouse::akko::KeyCode>>, fnl: Option<Vec<glance_mouse::akko::KeyCode>> },
     KbdPicture { kb: glance_mouse::akko::Keyboard, colors: Vec<u32> },
+    PadRead { key: String },
+    PadSave { key: String, now: glance_mouse::bigbig::Config, want: glance_mouse::bigbig::Config },
 }
 
 pub struct Mice {
@@ -180,6 +199,22 @@ impl Mice {
     pub fn save_keys(&self, kb: &glance_mouse::akko::Keyboard, base: Option<Vec<glance_mouse::akko::KeyCode>>, fnl: Option<Vec<glance_mouse::akko::KeyCode>>) { self.busy(kb, "saving the keys…"); let _ = self.tx.send(Cmd::KbdSave { kb: kb.clone(), base, fnl }); }
     pub fn send_picture(&self, kb: &glance_mouse::akko::Keyboard, colors: Vec<u32>) { self.busy(kb, "sending the colours…"); let _ = self.tx.send(Cmd::KbdPicture { kb: kb.clone(), colors }); }
     fn busy(&self, kb: &glance_mouse::akko::Keyboard, what: &str) { if let Ok(mut st) = self.state.lock() { if let Some(k) = st.keyboards.iter_mut().find(|k| &k.kb == kb) { k.busy = Some(what.to_string()); k.error = None; } } }
+
+    pub fn pad_read(&self, key: &str) { self.pad_busy(key, "reading the controller…"); let _ = self.tx.send(Cmd::PadRead { key: key.to_string() }); }
+    pub fn pad_save(&self, key: &str, now: glance_mouse::bigbig::Config, want: glance_mouse::bigbig::Config) { self.pad_busy(key, "saving to the controller…"); let _ = self.tx.send(Cmd::PadSave { key: key.to_string(), now, want }); }
+    fn pad_busy(&self, key: &str, what: &str) { if let Ok(mut st) = self.state.lock() { if let Some(p) = st.pads.iter_mut().find(|p| p.pad.key == key) { p.busy = Some(what.to_string()); p.error = None; } } }
+    /// Edit the settings of controller `key` in place (starts from what was read).
+    pub fn pad_edit(&self, key: &str, f: impl FnOnce(&mut glance_mouse::bigbig::Config)) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(p) = st.pads.iter_mut().find(|p| p.pad.key == key) {
+                // Not while a save is running: it would clear the newer edit when it ends.
+                if p.busy.is_some() { return; }
+                if p.edit.is_none() { p.edit = p.now.clone(); }
+                if let Some(e) = p.edit.as_mut() { f(e); }
+            }
+        }
+    }
+    pub fn pad_undo(&self, key: &str) { if let Ok(mut st) = self.state.lock() { if let Some(p) = st.pads.iter_mut().find(|p| p.pad.key == key) { p.edit = None; p.error = None; } } }
 
     pub fn snapshot(&self) -> State { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -350,6 +385,37 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
                 drop(st);
                 post(main);
             }
+            Some(Cmd::PadRead { key }) => {
+                let pad = state.lock().unwrap().pads.iter().find(|p| p.pad.key == key).map(|p| p.pad.clone());
+                let r = match pad { Some(p) => locked(|| glance_mouse::bigbig::read(&p)), None => Err("controller not connected".into()) };
+                if let Err(e) = &r { crate::log(&format!("controller {key}: not read: {e}")); }
+                let mut st = state.lock().unwrap();
+                if let Some(p) = st.pads.iter_mut().find(|p| p.pad.key == key) {
+                    p.busy = None;
+                    match r { Ok(c) => { p.now = Some(c); p.edit = None; p.error = None; } Err(e) => p.error = Some(e) }
+                }
+                drop(st);
+                post(main);
+            }
+            Some(Cmd::PadSave { key, now, want }) => {
+                let pad = state.lock().unwrap().pads.iter().find(|p| p.pad.key == key).map(|p| p.pad.clone());
+                let r = match pad {
+                    Some(_) if pad_app_running() => Err("BIGBIG WON Assistants is running: quit it so the two do not overwrite each other".to_string()),
+                    Some(ref p) => locked(|| { pad_backup(p, &now)?; glance_mouse::bigbig::write(p, &now, &want) }),
+                    None => Err("controller not connected".into()),
+                };
+                // After a failed save show what the controller really holds now (part may be written);
+                // the edit is kept so it can be saved again.
+                let fresh = if r.is_err() { pad.as_ref().and_then(|p| locked(|| glance_mouse::bigbig::read(p)).ok()) } else { None };
+                match &r { Ok(_) => crate::log(&format!("controller {key}: settings saved")), Err(e) => crate::log(&format!("controller {key}: not saved: {e}")) }
+                let mut st = state.lock().unwrap();
+                if let Some(p) = st.pads.iter_mut().find(|p| p.pad.key == key) {
+                    p.busy = None;
+                    match r { Ok(c) => { p.now = Some(c); p.edit = None; p.error = None; } Err(e) => { if let Some(c) = fresh { p.now = Some(c); } p.error = Some(e) } }
+                }
+                drop(st);
+                post(main);
+            }
             Some(Cmd::Release { key }) => { wanted.remove(&key); }
             Some(Cmd::Apply { key, profile, s, store }) => {
                 let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());
@@ -414,6 +480,47 @@ fn vendor_running(family: glance_mouse::Family) -> Option<&'static str> {
     }
 }
 
+fn process_running(names: &[&str]) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                let exe = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+                if names.contains(&exe.as_str()) { found = true; break; }
+                if Process32NextW(snap, &mut e).is_err() { break; }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// BIGBIG WON Assistants keeps its own copy and writes it back on Save: one writer at a time.
+pub fn pad_app_running() -> bool { process_running(&["bigbigwonassistant.exe"]) }
+
+/// Profile and macros as they were before Glance's first write (kept in %APPDATA%\Glance\pad-backup).
+fn pad_backup(p: &glance_mouse::bigbig::Pad, now: &glance_mouse::bigbig::Config) -> Result<(), String> {
+    let dir = crate::config::Config::dir().join("pad-backup");
+    let file = dir.join(format!("{}.bin", p.key.replace([':', '/', '\\'], "_")));
+    // An existing backup counts only when it starts with a whole, sealed profile.
+    if let Ok(b) = std::fs::read(&file) {
+        let n = glance_mouse::bigbig::PROFILE_LEN;
+        if b.len() > n && glance_mouse::bigbig::crc16(&b[2..n]) == u16::from_be_bytes([b[0], b[1]]) { return Ok(()); }
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("backup folder: {e}"))?;
+    let mut bytes = now.profile.clone();
+    for m in &now.macros { bytes.extend(m.record()); }
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("backup: {e}"))?;
+    if std::fs::read(&tmp).ok().as_deref() != Some(&bytes[..]) { return Err("backup did not read back".into()); }
+    std::fs::rename(&tmp, &file).map_err(|e| format!("backup: {e}"))?;
+    Ok(())
+}
+
 fn apply(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, store: bool) -> Result<(), String> {
     if let Some(v) = vendor_running(m.family) { return Err(format!("{v} is running: quit it so Glance can set this mouse")); }
     if m.caps.profiles > 1 {
@@ -442,6 +549,23 @@ fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String
     }
     for k in &kbs { if !st.keyboards.iter().any(|o| o.kb.key == k.kb.key) { crate::log(&format!("keyboard found: {} [{}] firmware {}", k.kb.name, k.kb.key, k.kb.firmware)); } }
     st.keyboards = kbs;
+    // Controllers: settings are read once per connection (a few short requests).
+    let pads = locked(glance_mouse::bigbig::scan);
+    let mut pl: Vec<PadLive> = Vec::new();
+    for pad in pads {
+        if let Some(o) = st.pads.iter().find(|o| o.pad == pad) { pl.push(o.clone()); continue; }
+        crate::log(&format!("controller found: {} [{}]", pad.name, pad.key));
+        pl.push(PadLive { pad, now: None, edit: None, busy: None, error: None });
+    }
+    st.pads = pl;
+    let unread: Vec<glance_mouse::bigbig::Pad> = st.pads.iter().filter(|p| p.now.is_none() && p.busy.is_none()).map(|p| p.pad.clone()).collect();
+    drop(st);
+    for pad in unread {
+        let r = locked(|| glance_mouse::bigbig::read(&pad));
+        if let Err(e) = &r { crate::log(&format!("controller {}: not read: {e}", pad.name)); }
+        if let Some(p) = state.lock().unwrap().pads.iter_mut().find(|p| p.pad == pad) { match r { Ok(c) => p.now = Some(c), Err(e) => p.error = Some(e) } }
+    }
+    let mut st = state.lock().unwrap();
     let before: Vec<String> = st.mice.iter().map(|l| l.mouse.key.clone()).collect();
     let mut mice = Vec::new();
     let mut fresh = Vec::new();

@@ -19,6 +19,7 @@ pub mod hid;
 pub mod akko;
 mod atk;
 mod leobog;
+pub mod bigbig;
 mod logitech;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

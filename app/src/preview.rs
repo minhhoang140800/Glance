@@ -108,6 +108,7 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         scanned: true,
         imports: Vec::new(),
         keyboards: Vec::new(),
+        pads: Vec::new(),
     };
     render(&dir.join("toast-profile.png"), crate::views::TOAST_W, crate::views::TOAST_H, |c| {
         let t = crate::views::Toast { kind: crate::views::ToastKind::Profile, title: "Profile 2".into(), line: "VXE R1 · valorant-win64-shipping".into() };
@@ -116,6 +117,7 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
     for (name, view) in [("keyboard-colours", 0u8), ("keyboard-keys", 1), ("keyboard-leobog", 2)] {
         render(&dir.join(format!("{name}.png")), 584.0, 820.0, |c| { crate::settings::preview_keyboard(c, view); })?;
     }
+    render(&dir.join("controller.png"), 584.0, 1500.0, |c| { crate::settings::preview_pad(c); })?;
     for (name, sel, tab) in [("mouse-g304", 0, 0), ("mouse-vxe", 1, 1)] {
         render(&dir.join(format!("{name}.png")), 584.0, 1260.0, |c| { crate::settings::preview_mouse(c, &cfg, &st, sel, tab); })?;
     }
