@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 pub mod hid;
+pub mod akko;
 mod atk;
 mod logitech;
 
@@ -185,3 +186,6 @@ pub fn demo_mice() -> Vec<Mouse> {
             dev: DevRef::Atk { path: vec![0], pid: 0, model: 0 } },
     ]
 }
+
+/// Keyboards whose lighting Glance can set (Akko on RoYuan firmware).
+pub fn scan_keyboards() -> Vec<akko::Keyboard> { akko::scan(&hid::enumerate()) }

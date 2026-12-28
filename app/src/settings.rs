@@ -92,13 +92,13 @@ enum Cmd {
     BtnSel(MButton),
     BindTab(u8),
     BindMenu(MButton),
+    MenuGroup(usize),
+    KbdLight(String, glance_mouse::akko::Light),
+    MenuPick(MButton, String),
     BindSet(MButton, String),
-    BindCapture(MButton),
     BindRecord(MButton),
     BindStepRemove(MButton, usize),
-    BindDelayAdd(MButton),
     BindDelayCycle(MButton, usize),
-    BindTextAdd(MButton),
     MouseRepeat(MButton),
     MouseInterval(MButton, i32),
     MouseAppAdd,
@@ -109,7 +109,7 @@ enum Cmd {
 
 /// What the one-line field is editing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Field { Device, Dpi(usize), Text(MButton) }
+enum Field { Device, Dpi(usize) }
 
 struct Editor { index: Option<usize>, label: HWND, text: HWND, font: HFONT }
 
@@ -139,6 +139,10 @@ pub struct Settings {
     btn_sel: MButton,
     bind_tab: u8,
     bind_capture: Option<(MButton, bool)>,
+    /// When the last key was recorded (the pause before the next one becomes a step).
+    last_key_at: Option<std::time::Instant>,
+    /// Commands menu open for this button, and the group shown on its right.
+    menu: Option<(MButton, usize)>,
 }
 
 impl Settings {
@@ -150,7 +154,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -412,7 +416,8 @@ fn paint(app: &mut App) {
     let editor_open = st.editor.is_some();
     let renaming = st.rename.as_ref().filter(|r| r.field == Field::Device).map(|r| r.index);
     let field_open = st.rename.as_ref().map(|r| r.field);
-    let (mouse_tab, dev_sel, btn_sel, bind_tab, bind_capture) = (st.mouse_tab, st.dev_sel, st.btn_sel, st.bind_tab, st.bind_capture);
+    let (mouse_tab, dev_sel, btn_sel, bind_tab, bind_capture, menu) = (st.mouse_tab, st.dev_sel, st.btn_sel, st.bind_tab, st.bind_capture, st.menu);
+    let mut menu_hot: Option<usize> = None;
     let mut tab_mouse: Option<usize> = None;
     let mice = app.mice.snapshot();
     let last_app = app.mice.last_app.clone();
@@ -521,7 +526,7 @@ fn paint(app: &mut App) {
             }
             PAGE_DEVICES => {
                 x.heading(cx, y, "Devices"); y += 44.0;
-                let tabs = device_tabs(&cfg, &snap);
+                let tabs = device_tabs(&cfg, &snap, &mice);
                 if tabs.is_empty() {
                     let t = if snap.battery_ready || mice.scanned { "No devices found" } else { "Scanning…" };
                     x.c.text(t, R::new(cx, y, cw, 30.0), Font::Label, MUTED, Align::Left);
@@ -551,9 +556,10 @@ fn paint(app: &mut App) {
                     let t = &tabs[sel];
                     tab_mouse = t.mouse;
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
+                    if let Some(k) = t.kbd.and_then(|k| mice.keyboards.get(k)) { y = paint_keyboard(&mut x, k, cx, cw, y); }
                     if let Some(m) = t.mouse {
                         y += 8.0;
-                        let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture };
+                        let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
                         y = paint_mouse(&mut x, &cfg, &mice, &last_app, v, cx, cw, y, &mut rename_rect);
                     }
                 }
@@ -669,6 +675,7 @@ fn paint(app: &mut App) {
                 if let Some(ly) = line_y { x.c.fill(R::new(cx, ly - 1.0, cw, 2.0), 1.0, MINT); }
             }
         }
+        if let Some(ov) = MENU.with(|m| m.borrow_mut().take()) { menu_hot = draw_menu(&mut x, ov); }
         x.c.pop_clip();
         if let Some((m, warn)) = &message {
             let r = R::new(NAV_W + 20.0, H - 50.0, W - NAV_W - 40.0, 36.0);
@@ -686,6 +693,8 @@ fn paint(app: &mut App) {
     st.content_h = content_h;
     st.rows = rows;
     if page == PAGE_DEVICES { st.mouse_sel = tab_mouse.unwrap_or(usize::MAX); }
+    // Hovering a group shows its commands, and they stay while the pointer moves over to them.
+    if let (Some(g), Some(m)) = (menu_hot, st.menu.as_mut()) { if m.1 != g { m.1 = g; win::invalidate(hwnd); } }
     if let Some((l, t)) = editor_rects { st.place_editor(l, t); }
     match rename_rect { Some(r) => st.place_rename(r), None => st.close_rename() }
     unsafe { let _ = EndPaint(hwnd, &ps); }
@@ -787,6 +796,8 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
             let st = app.settings.as_mut()?;
             let (x, y) = win::lparam_xy(lp);
             let id = st.surface.id_at(x, y);
+            // A click on nothing closes the Commands menu.
+            if id == Id::None && st.menu.take().is_some() { win::invalidate(hwnd); }
             if id == st.surface.pressed {
                 if let Id::S(n) = id { if let Some(cmd) = st.cmds.get(n as usize).cloned() { run(app, cmd); } }
             }
@@ -908,6 +919,7 @@ fn run(app: &mut App, cmd: Cmd) {
     let hwnd = match app.settings.as_ref() { Some(s) => s.surface.hwnd, None => return };
     let mut changed = true;
     let mut message: Option<(String, bool)> = None;
+    if !matches!(cmd, Cmd::BindMenu(_) | Cmd::MenuGroup(_) | Cmd::MenuPick(..)) { if let Some(s) = app.settings.as_mut() { s.menu = None; } }
     let cmd_kind = if matches!(cmd, Cmd::ActMove(..) | Cmd::ActRemove(_) | Cmd::DevMove(..) | Cmd::DevForget(_) | Cmd::MetricMove(..)) { ListEdit::Yes } else { ListEdit::No };
     match cmd {
         Cmd::Page(p) => { if app.settings.as_mut().and_then(|s| s.bind_capture.take()).is_some() { app.register_hotkeys(); } if let Some(s) = app.settings.as_mut() { if s.page != p { s.close_editor(); s.close_rename(); } s.page = p; s.scroll = 0.0; s.message = None; } app.apply_mouse(None); if p == PAGE_MOUSE { app.mice.rescan(); } changed = false; }
@@ -1046,8 +1058,14 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::InstallUpdate => { app.install_update(); changed = false; }
         Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
+        Cmd::KbdLight(key, l) => {
+            // Shown at once; the worker writes it and reads it back.
+            if let Ok(mut st) = app.mice.state.lock() { if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb.key == key) { k.light = Some(l); } }
+            app.mice.set_light(&key, l);
+            changed = false;
+        }
         Cmd::DevTab(ti, _) => {
-            let tabs = device_tabs(&app.cfg, &app.shared.snapshot());
+            let tabs = device_tabs(&app.cfg, &app.shared.snapshot(), &app.mice.snapshot());
             let mut stop = false;
             if let Some(s) = app.settings.as_mut() {
                 s.dev_sel = ti;
@@ -1059,7 +1077,7 @@ fn run(app: &mut App, cmd: Cmd) {
             app.apply_mouse(None);
             changed = false;
         }
-        c @ (Cmd::BtnSel(_) | Cmd::BindTab(_) | Cmd::BindMenu(_) | Cmd::BindSet(..) | Cmd::BindCapture(_) | Cmd::BindRecord(_) | Cmd::BindStepRemove(..) | Cmd::BindDelayAdd(_) | Cmd::BindDelayCycle(..) | Cmd::BindTextAdd(_) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
+        c @ (Cmd::BtnSel(_) | Cmd::BindTab(_) | Cmd::BindMenu(_) | Cmd::MenuGroup(_) | Cmd::MenuPick(..) | Cmd::BindSet(..) | Cmd::BindRecord(_) | Cmd::BindStepRemove(..) | Cmd::BindDelayCycle(..) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
             | Cmd::MouseRepeat(_) | Cmd::MouseInterval(..) | Cmd::MouseAppAdd | Cmd::MouseAppQuick(_) | Cmd::MouseAppRemove(_) | Cmd::MouseRescan) => {
             run_mouse(app, c);
             changed = false;
@@ -1148,7 +1166,7 @@ pub fn _unused(_: MetricKind) {}
 // ---------------------------------------------------------------- Settings › Mouse
 
 #[derive(Clone, Copy)]
-struct MouseView { sel: usize, tab: usize, field: Option<Field>, btn: MButton, bind_tab: u8, capture: Option<(MButton, bool)> }
+struct MouseView { sel: usize, tab: usize, field: Option<Field>, btn: MButton, bind_tab: u8, capture: Option<(MButton, bool)>, menu: Option<(MButton, usize)> }
 
 fn rate_label(hz: u16) -> String { if hz >= 1000 { format!("{}K", hz / 1000) } else { hz.to_string() } }
 
@@ -1325,28 +1343,78 @@ const GROUPS: [(&str, &[(&str, &str)]); 6] = [
 /// Every ready-made assignment, flat.
 static COMMANDS: std::sync::LazyLock<Vec<(&'static str, &'static str)>> = std::sync::LazyLock::new(|| GROUPS.iter().flat_map(|(_, l)| l.iter().copied()).collect());
 
-/// Popup menu of the ready-made assignments at the cursor; Some(binding) when one was picked
-/// ("" = the button's default).
-fn command_menu(owner: HWND, b: MButton) -> Option<String> {
-    unsafe {
-        let root = CreatePopupMenu().ok()?;
-        let add = |m: HMENU, id: usize, text: &str| { let t = win::wide(text); let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(t.as_ptr())); };
-        add(root, 1, default_label(b));
-        let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-        let mut id = 2usize;
-        let mut ids = Vec::new();
-        for (group, items) in GROUPS {
-            let Ok(sub) = CreatePopupMenu() else { continue };
-            for (label, keys) in items.iter() { add(sub, id, label); ids.push((id, *keys)); id += 1; }
-            let t = win::wide(group);
-            let _ = AppendMenuW(root, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
-        }
-        let (x, y) = win::cursor();
-        let _ = SetForegroundWindow(owner);
-        let picked = TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, owner, None).0 as usize;
-        let _ = DestroyMenu(root);
-        match picked { 0 => None, 1 => Some(String::new()), n => ids.iter().find(|(i, _)| *i == n).map(|(_, k)| k.to_string()) }
+/// Commands menu of a button, drawn over the page after everything else.
+struct MenuOverlay { button: MButton, anchor: R, group: usize, current: String }
+
+thread_local! {
+    static MENU: std::cell::RefCell<Option<MenuOverlay>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Draws the open Commands menu (groups on the left, the group's commands on the right) in the
+/// panel style; returns the group under the pointer.
+fn draw_menu(x: &mut Ctx, ov: MenuOverlay) -> Option<usize> {
+    const ROW_H: f32 = 30.0;
+    const PAD: f32 = 6.0;
+    let gw = 170.0;
+    let iw = 180.0;
+    let rows = GROUPS.len() + 1;
+    let h = PAD * 2.0 + ROW_H * rows as f32 + 9.0;
+    // Under the button, or above it when the window ends first; right-aligned to the button.
+    let gx = (ov.anchor.right() - gw - iw - 4.0).max(NAV_W + 8.0);
+    let gy = if ov.anchor.bottom() + 4.0 + h > H - 8.0 { ov.anchor.y - 4.0 - h } else { ov.anchor.bottom() + 4.0 };
+    let left = R::new(gx, gy, gw, h);
+    // A catch-all hit so clicks in the gaps do not reach what lies below.
+    let catch = x.id(Cmd::MenuGroup(ov.group));
+    x.c.fill(left.inset(-1.0), 10.0, 0x0B0D10);
+    x.c.fill(left, 10.0, 0x1D2129);
+    x.c.stroke(left, 10.0, LINE, 1.0);
+    x.hits.push(Hit { id: catch, r: left, tip: String::new(), focusable: false });
+    let mut ry = gy + PAD;
+    let row = |x: &mut Ctx, r: R, text: &str, on: bool, hot: bool, arrow: bool| {
+        if hot { x.c.fill(r, 6.0, CARD_HOVER); }
+        x.c.text(text, R::new(r.x + 12.0, r.y, r.w - 34.0, r.h), Font::Small, if on { MINT } else { TEXT }, Align::Left);
+        if arrow { x.c.text("›", R::new(r.right() - 24.0, r.y, 16.0, r.h), Font::Label, MUTED, Align::Center); }
+    };
+    let dr = R::new(gx + PAD, ry, gw - 2.0 * PAD, ROW_H);
+    let did = x.id(Cmd::MenuPick(ov.button, String::new()));
+    let hot = x.hot(did);
+    row(x, dr, default_label(ov.button), ov.current.is_empty(), hot, false);
+    x.hits.push(Hit { id: did, r: dr, tip: String::new(), focusable: true });
+    ry += ROW_H + 4.0;
+    x.c.line(gx + 10.0, ry, gx + gw - 10.0, ry, LINE, 1.0);
+    ry += 5.0;
+    let mut hot_group = None;
+    let mut rects = Vec::new();
+    for (gi, (name, items)) in GROUPS.iter().enumerate() {
+        let r = R::new(gx + PAD, ry, gw - 2.0 * PAD, ROW_H);
+        let id = x.id(Cmd::MenuGroup(gi));
+        let hot = x.hot(id);
+        if hot { hot_group = Some(gi); }
+        let has_current = items.iter().any(|(_, k)| k.eq_ignore_ascii_case(&ov.current));
+        row(x, r, name, has_current, hot || gi == ov.group, true);
+        x.hits.push(Hit { id, r, tip: String::new(), focusable: true });
+        rects.push(r);
+        ry += ROW_H;
     }
+    // Commands of the shown group, level with it.
+    let g = hot_group.unwrap_or(ov.group).min(GROUPS.len() - 1);
+    let items = GROUPS[g].1;
+    let ih = PAD * 2.0 + ROW_H * items.len() as f32;
+    let iy = (rects[g].y - PAD).min(H - 8.0 - ih).max(gy);
+    let right = R::new(gx + gw + 4.0, iy, iw, ih);
+    x.c.fill(right.inset(-1.0), 10.0, 0x0B0D10);
+    x.c.fill(right, 10.0, 0x1D2129);
+    x.c.stroke(right, 10.0, LINE, 1.0);
+    let catch2 = x.id(Cmd::MenuGroup(g));
+    x.hits.push(Hit { id: catch2, r: right, tip: String::new(), focusable: false });
+    for (i, (label, keys)) in items.iter().enumerate() {
+        let r = R::new(right.x + PAD, iy + PAD + i as f32 * ROW_H, iw - 2.0 * PAD, ROW_H);
+        let id = x.id(Cmd::MenuPick(ov.button, keys.to_string()));
+        let hot = x.hot(id);
+        row(x, r, label, keys.eq_ignore_ascii_case(&ov.current), hot, false);
+        x.hits.push(Hit { id, r, tip: String::new(), focusable: true });
+    }
+    hot_group
 }
 
 fn default_label(b: MButton) -> &'static str {
@@ -1365,7 +1433,7 @@ fn bind_label(b: MButton, bind: &crate::config::ButtonBind) -> String {
 /// Mouse seen from above with call-outs to its buttons; the selected button's assignment below.
 /// Returns the y below.
 #[allow(clippy::too_many_arguments)]
-fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, key: &str, v: MouseView, cx: f32, cw: f32, mut y: f32, field_rect: &mut Option<R>) -> f32 {
+fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, key: &str, v: MouseView, cx: f32, cw: f32, mut y: f32, _field_rect: &mut Option<R>) -> f32 {
     let logi = key.starts_with("logi:");
     let (a, b) = (54.0f32, 104.0f32);
     let mx = cx + cw / 2.0;
@@ -1440,22 +1508,23 @@ fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, key: &str, v: M
     // One row: what the button does, then pick a command, record keys, or open the macro steps.
     x.c.text(bsel.label(), R::new(cx, y, 200.0, 20.0), Font::Small, MUTED, Align::Left);
     y += 22.0;
-    let capturing = v.capture == Some((bsel, false));
+    let recording = v.capture == Some((bsel, true));
     let single = matches!(crate::macros::parse(&keys).as_deref(), Ok([crate::macros::Step::Combo { .. }]) | Ok([crate::macros::Step::Capture]) | Ok([crate::macros::Step::Click(_)]));
-    let macro_open = v.bind_tab == 2 || bind.repeat || (!keys.is_empty() && !single && COMMANDS.iter().all(|(_, c)| !c.eq_ignore_ascii_case(&keys)));
-    let bw = [118.0, 100.0, 76.0];
-    let fw = cw - bw.iter().sum::<f32>() - 3.0 * 6.0;
+    let macro_open = v.bind_tab == 2 || recording || bind.repeat || (!keys.is_empty() && !single && COMMANDS.iter().all(|(_, c)| !c.eq_ignore_ascii_case(&keys)));
+    let bw = [124.0, 84.0];
+    let fw = cw - bw.iter().sum::<f32>() - 2.0 * 6.0;
     let fr = R::new(cx, y, fw, 32.0);
-    x.c.fill(fr, 8.0, if capturing { 0x0E0F14 } else { CARD });
-    x.c.stroke(fr, 8.0, if capturing { MINT } else { LINE }, 1.0);
-    let t = if capturing { "Press the keys…".to_string() } else { bind_label(bsel, bind) };
+    x.c.fill(fr, 8.0, if recording { 0x0E0F14 } else { CARD });
+    x.c.stroke(fr, 8.0, if recording { MINT } else { LINE }, 1.0);
+    let t = if recording && keys.is_empty() { "Press the keys…".to_string() } else { bind_label(bsel, bind) };
     x.c.text(&t, R::new(fr.x + 12.0, fr.y, fr.w - 24.0, fr.h), Font::Label, TEXT, Align::Left);
     let mut bx = cx + fw + 6.0;
-    x.button(R::new(bx, y + 1.0, bw[0], 30.0), "Commands ▾", Cmd::BindMenu(bsel), false, "");
+    let menu_open = v.menu.map(|m| m.0 == bsel).unwrap_or(false);
+    let br = R::new(bx, y + 1.0, bw[0], 30.0);
+    x.button(br, "Commands  ▾", Cmd::BindMenu(bsel), menu_open, "");
+    if menu_open { MENU.with(|m| *m.borrow_mut() = Some(MenuOverlay { button: bsel, anchor: br, group: v.menu.map(|m| m.1).unwrap_or(0), current: keys.clone() })); }
     bx += bw[0] + 6.0;
-    x.button(R::new(bx, y + 1.0, bw[1], 30.0), if capturing { "Cancel" } else { "Record keys" }, Cmd::BindCapture(bsel), capturing, "Press a key or combination; Esc cancels");
-    bx += bw[1] + 6.0;
-    x.button(R::new(bx, y + 1.0, bw[2], 30.0), "Macro", Cmd::BindTab(2), macro_open, "Several steps, pauses, text, repeat while held");
+    x.button(R::new(bx, y + 1.0, bw[1], 30.0), "Macro", Cmd::BindTab(2), macro_open, "Record keys; pauses between them are kept");
     y += 42.0;
     if !macro_open { return y; }
     let steps = crate::macros::split(&keys);
@@ -1478,21 +1547,10 @@ fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, key: &str, v: M
         x.icon_button(R::new(r.right() - 26.0, r.y + 3.0, 22.0, 24.0), Icon::Close, Cmd::BindStepRemove(bsel, i), "Remove", true);
         px += w + 6.0;
     }
-    // Step tools on the same line when they fit.
-    let recording = v.capture == Some((bsel, true));
-    let tools = 96.0 + 90.0 + 90.0 + 12.0;
-    if px + tools > cx + cw { px = cx; if !steps.is_empty() { y += 38.0; } }
-    x.button(R::new(px, y, 96.0, 30.0), if recording { "Stop" } else { "Record" }, Cmd::BindRecord(bsel), recording, "Each key or combination you press becomes a step");
-    x.button(R::new(px + 102.0, y, 90.0, 30.0), "+ Pause", Cmd::BindDelayAdd(bsel), false, "");
-    x.button(R::new(px + 198.0, y, 90.0, 30.0), "+ Text", Cmd::BindTextAdd(bsel), false, "");
+    // Record sits after the steps when it fits.
+    if px + 96.0 > cx + cw { px = cx; if !steps.is_empty() { y += 38.0; } }
+    x.button(R::new(px, y, 96.0, 30.0), if recording { "Stop" } else { "Record" }, Cmd::BindRecord(bsel), recording, "Press keys one after another; Esc or Stop ends");
     y += 38.0;
-    if v.field == Some(Field::Text(bsel)) {
-        let fr = R::new(cx, y, cw, 32.0);
-        x.c.fill(fr, 6.0, 0x0E0F14);
-        x.c.stroke(fr, 6.0, MINT, 1.0);
-        *field_rect = Some(R::new(fr.x + 8.0, fr.y + 4.0, fr.w - 16.0, fr.h - 8.0));
-        y += 40.0;
-    }
     x.check(cx + 4.0, y + 20.0, bind.repeat, Cmd::MouseRepeat(bsel), "Repeat while held");
     x.c.text("Repeat while held", R::new(cx + 30.0, y, 200.0, 40.0), Font::Label, TEXT, Align::Left);
     if bind.repeat {
@@ -1509,7 +1567,15 @@ fn bind_key(app: &mut App, b: MButton, combo: String, record: bool) {
     let Some((m, t)) = mouse_target(app) else { return };
     let bb = app.cfg.mice[m].profiles[t].bind_mut(b);
     if record {
-        bb.keys = if bb.keys.trim().is_empty() { combo } else { format!("{}, {combo}", bb.keys.trim()) };
+        // The pause since the previous key is kept as a step (rounded to 10 ms).
+        let now = std::time::Instant::now();
+        let gap = app.settings.as_mut().and_then(|s| s.last_key_at.replace(now)).map(|t| ((now - t).as_millis() as u32 + 5) / 10 * 10);
+        let bb = app.cfg.mice[m].profiles[t].bind_mut(b);
+        bb.keys = match (bb.keys.trim().is_empty(), gap) {
+            (true, _) => combo,
+            (false, Some(ms)) => format!("{}, {}ms, {combo}", bb.keys.trim(), ms.clamp(10, 5000)),
+            (false, None) => format!("{}, {combo}", bb.keys.trim()),
+        };
     } else {
         bb.keys = combo;
         if let Some(s) = app.settings.as_mut() { s.bind_capture = None; }
@@ -1519,14 +1585,14 @@ fn bind_key(app: &mut App, b: MButton, combo: String, record: bool) {
 }
 
 /// One tab per device on Settings › Devices: a battery device, a configurable mouse, or both.
-struct DevTabInfo { name: String, icon: Icon, sub: String, dev: Option<usize>, mouse: Option<usize> }
+struct DevTabInfo { name: String, icon: Icon, sub: String, dev: Option<usize>, mouse: Option<usize>, kbd: Option<usize> }
 
 /// Model word of a mouse name ("G304", "R1"): the first word with a digit.
 fn model_word(name: &str) -> Option<String> {
     name.split_whitespace().find(|w| w.chars().any(|c| c.is_ascii_digit())).map(|w| w.to_ascii_lowercase())
 }
 
-fn device_tabs(cfg: &crate::config::Config, snap: &crate::state::Snapshot) -> Vec<DevTabInfo> {
+fn device_tabs(cfg: &crate::config::Config, snap: &crate::state::Snapshot, mice: &crate::mouse::State) -> Vec<DevTabInfo> {
     let mut used = vec![false; cfg.mice.len()];
     let mut out = Vec::new();
     for (i, d) in cfg.devices.iter().enumerate() {
@@ -1537,10 +1603,14 @@ fn device_tabs(cfg: &crate::config::Config, snap: &crate::state::Snapshot) -> Ve
         } else { None };
         if let Some(mi) = mouse { used[mi] = true; }
         let sub = match snap.devices.iter().find(|v| v.key == d.key) { Some(v) => views::device_item(v, d.threshold).value, None => "—".into() };
-        out.push(DevTabInfo { name, icon: Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), sub, dev: Some(i), mouse });
+        out.push(DevTabInfo { name, icon: Icon::for_kind(d.icon.as_deref().unwrap_or(&d.kind)), sub, dev: Some(i), mouse, kbd: None });
     }
     for (mi, m) in cfg.mice.iter().enumerate() {
-        if !used[mi] { out.push(DevTabInfo { name: m.name.clone(), icon: Icon::Mouse, sub: "Settings".into(), dev: None, mouse: Some(mi) }); }
+        if !used[mi] { out.push(DevTabInfo { name: m.name.clone(), icon: Icon::Mouse, sub: "Settings".into(), dev: None, mouse: Some(mi), kbd: None }); }
+    }
+    // Wired keyboards have no battery: they only come from the lighting scan.
+    for (ki, k) in mice.keyboards.iter().enumerate() {
+        out.push(DevTabInfo { name: k.kb.name.clone(), icon: Icon::Keyboard, sub: "Cable".into(), dev: None, mouse: None, kbd: Some(ki) });
     }
     out
 }
@@ -1627,34 +1697,36 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
             if let Some(s) = app.settings.as_mut() { s.open_field(Field::Dpi(i), i, &v.to_string()); }
             return;
         }
-        Cmd::BindCapture(b) | Cmd::BindRecord(b) => {
-            let record = matches!(cmd, Cmd::BindRecord(_));
+        Cmd::BindRecord(b) => {
             let was = app.settings.as_ref().and_then(|s| s.bind_capture);
-            if was == Some((b, record)) {
-                // Second click: stop.
+            if was == Some((b, true)) {
                 if let Some(s) = app.settings.as_mut() { s.bind_capture = None; }
                 app.register_hotkeys();
             } else {
                 // Glance's own shortcuts would eat the keys while they are being recorded.
                 unsafe { let _ = UnregisterHotKey(Some(app.main), 1); let _ = UnregisterHotKey(Some(app.main), 2); }
                 crate::keyhook::uninstall();
-                if record { app.cfg.mice[m].profiles[t].bind_mut(b).keys.clear(); app.cfg.save(); }
-                if let Some(s) = app.settings.as_mut() { s.bind_capture = Some((b, record)); s.close_rename(); unsafe { let _ = SetFocus(Some(s.surface.hwnd)); } }
+                app.cfg.mice[m].profiles[t].bind_mut(b).keys.clear();
+                app.cfg.save();
+                if let Some(s) = app.settings.as_mut() { s.bind_capture = Some((b, true)); s.last_key_at = None; s.bind_tab = 2; s.menu = None; s.close_rename(); unsafe { let _ = SetFocus(Some(s.surface.hwnd)); } }
             }
             if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
             return;
         }
         Cmd::BindMenu(b) => {
-            let owner = app.settings.as_ref().map(|s| s.surface.hwnd).unwrap_or_default();
-            app.defer(move || {
-                if let Some(keys) = command_menu(owner, b) {
-                    with_app(|a| { if let Some((m, t)) = mouse_target(a) { a.cfg.mice[m].profiles[t].bind_mut(b).keys = keys; mouse_saved(a, m); } });
-                }
-            });
+            if let Some(s) = app.settings.as_mut() { s.menu = if s.menu.map(|m| m.0 == b).unwrap_or(false) { None } else { Some((b, 0)) }; win::invalidate(s.surface.hwnd); }
             return;
         }
-        Cmd::BindTextAdd(b) => {
-            if let Some(s) = app.settings.as_mut() { s.open_field(Field::Text(b), 0, ""); }
+        Cmd::MenuGroup(g) => {
+            if let Some(s) = app.settings.as_mut() { if let Some(m) = s.menu.as_mut() { m.1 = g; } win::invalidate(s.surface.hwnd); }
+            return;
+        }
+        Cmd::MenuPick(b, keys) => {
+            if let Some(s) = app.settings.as_mut() { s.menu = None; }
+            let p = app.cfg.mice[m].profiles[t].bind_mut(b);
+            p.keys = keys;
+            p.repeat = false;
+            mouse_saved(app, m);
             return;
         }
         Cmd::MouseAppAdd => {
@@ -1687,7 +1759,6 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
         Cmd::MouseRepeat(b) => { let bb = p.bind_mut(b); bb.repeat = !bb.repeat; }
         Cmd::BindSet(b, keys) => { p.bind_mut(b).keys = keys; }
         Cmd::BindStepRemove(b, i) => { let bb = p.bind_mut(b); let mut v = crate::macros::split(&bb.keys); if i < v.len() { v.remove(i); } bb.keys = v.join(", "); }
-        Cmd::BindDelayAdd(b) => { let bb = p.bind_mut(b); bb.keys = if bb.keys.trim().is_empty() { "50ms".into() } else { format!("{}, 50ms", bb.keys.trim()) }; }
         Cmd::BindDelayCycle(b, i) => {
             const DELAYS: [u32; 7] = [10, 25, 50, 100, 250, 500, 1000];
             let bb = p.bind_mut(b);
@@ -1718,13 +1789,6 @@ fn finish_mouse_field(app: &mut App, field: Field, text: &str) {
             let v = ((v.clamp(lo, hi) + step / 2) / step * step).clamp(lo, hi);
             if let Some(d) = app.cfg.mice[m].profiles[t].dpi.get_mut(i) { *d = v; }
         }
-        Field::Text(b) => {
-            let t2 = text.replace('"', "'");
-            if t2.is_empty() { return; }
-            let bb = app.cfg.mice[m].profiles[t].bind_mut(b);
-            let step = format!("\"{t2}\"");
-            bb.keys = if bb.keys.trim().is_empty() { step } else { format!("{}, {step}", bb.keys.trim()) };
-        }
         Field::Device => return,
     }
     mouse_saved(app, m);
@@ -1737,8 +1801,73 @@ pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mo
     let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover: Id::None };
     let mut fr = None;
     let cw = W - NAV_W - 56.0;
-    let v = MouseView { sel, tab, field: None, btn: MButton::Forward, bind_tab: 2, capture: None };
+    let v = MouseView { sel, tab, field: None, btn: MButton::Forward, bind_tab: 2, capture: None, menu: if tab == 1 { Some((MButton::Forward, 3)) } else { None } };
     let mut y = 22.0;
     if let Some(i) = cfg.devices.iter().position(|d| d.kind == "mouse") { y = device_card(&mut x, cfg, &crate::state::Snapshot::default(), i, None, &mut fr, 28.0, cw, y) + 8.0; }
-    paint_mouse(&mut x, cfg, st, "game.exe", v, 28.0, cw, y, &mut fr)
+    let end = paint_mouse(&mut x, cfg, st, "game.exe", v, 28.0, cw, y, &mut fr);
+    if let Some(ov) = MENU.with(|m| m.borrow_mut().take()) { draw_menu(&mut x, ov); }
+    end
+}
+
+const KBD_WRITE: bool = false;
+
+/// Lighting of a keyboard tab: mode, brightness, speed, colour or rainbow. Returns the y below.
+fn paint_keyboard(x: &mut Ctx, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut y: f32) -> f32 {
+    use glance_mouse::akko::MODES;
+    let line = match &k.error { Some(e) => format!("Cable · firmware {} · {}", k.kb.firmware, crate::config::short(e, 50)), None => format!("Cable · firmware {}", k.kb.firmware) };
+    x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if k.error.is_some() { ORANGE } else { MUTED }, Align::Left);
+    y += 30.0;
+    let Some(l) = k.light else {
+        x.c.text("Lighting could not be read", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
+        return y + ROW;
+    };
+    // Writing is held back: after one lighting write the test keyboard stopped answering settings
+    // requests until it was plugged in again. Shown read-only until that is understood.
+    if !KBD_WRITE {
+        let name = glance_mouse::akko::MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
+        for (t, v) in [("Lighting", name), ("Brightness", format!("{} of 4", l.brightness)), ("Colour", if l.mode == 13 { "Set per key".into() } else if l.rainbow { "Rainbow".into() } else { format!("#{:06X}", l.color) })] {
+            x.label(cx, y, 200.0, t, "");
+            x.c.text(&v, R::new(cx + cw - 300.0, y, 300.0, ROW), Font::Label, MUTED, Align::Right);
+            y += ROW;
+        }
+        return y;
+    }
+    let key = k.kb.key.clone();
+    let set = |f: &dyn Fn(&mut glance_mouse::akko::Light)| { let mut n = l; f(&mut n); Cmd::KbdLight(key.clone(), n) };
+    let i = MODES.iter().position(|(m, _)| *m == l.mode);
+    let name = i.map(|i| MODES[i].1.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
+    let prev = MODES[i.map(|i| (i + MODES.len() - 1) % MODES.len()).unwrap_or(0)].0;
+    let next = MODES[i.map(|i| (i + 1) % MODES.len()).unwrap_or(0)].0;
+    x.label(cx, y, 200.0, "Lighting", "");
+    let sx = cx + cw - 222.0;
+    x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, set(&|n| n.mode = prev), "Previous effect", true);
+    x.c.text(&name, R::new(sx + 28.0, y, 166.0, ROW), Font::Label, TEXT, Align::Center);
+    x.icon_button(R::new(sx + 194.0, y + 10.0, 28.0, 28.0), Icon::Up, set(&|n| n.mode = next), "Next effect", true);
+    y += ROW;
+    x.label(cx, y, 200.0, "Brightness", "");
+    let items: Vec<(String, Cmd, bool)> = (0..=4u8).map(|b| (b.to_string(), set(&|n| n.brightness = b), l.brightness == b)).collect();
+    segments(x, cx + cw, y, &items);
+    y += ROW;
+    if l.mode != 1 && l.mode != 13 {
+        x.label(cx, y, 200.0, "Speed", "");
+        let items: Vec<(String, Cmd, bool)> = (1..=5u8).map(|s| (s.to_string(), set(&|n| n.speed = s), l.speed == s)).collect();
+        segments(x, cx + cw, y, &items);
+        y += ROW;
+    }
+    if l.mode != 13 {
+        x.label(cx, y, 120.0, "Colour", "");
+        let mut px = cx + cw - (STAGE_COLORS.len() as f32 * 34.0) - 96.0;
+        x.button(R::new(px, y + 9.0, 86.0, 30.0), "Rainbow", set(&|n| n.rainbow = !n.rainbow), l.rainbow, "");
+        px += 96.0;
+        for c in STAGE_COLORS {
+            let r = R::new(px + 6.0, y + 12.0, 24.0, 24.0);
+            let id = x.id(set(&|n| { n.rainbow = false; n.color = c; }));
+            x.c.circle(r.cx(), r.cy(), 10.0, c, 0.0, true);
+            if !l.rainbow && l.color == c { x.c.circle(r.cx(), r.cy(), 13.5, TEXT, 1.5, false); } else if x.hot(id) { x.c.circle(r.cx(), r.cy(), 13.5, MUTED, 1.0, false); }
+            x.hits.push(Hit { id, r, tip: String::new(), focusable: true });
+            px += 34.0;
+        }
+        y += ROW;
+    }
+    y
 }

@@ -134,6 +134,25 @@ fn main() {
         if let Err(e) = preview::run(args.get(i + 1).map(String::as_str).unwrap_or("preview")) { eprintln!("preview: {e}"); std::process::exit(1); }
         return;
     }
+    // glance.exe --relaunch <pid>: after a light update, the new exe waits for the old process to end and
+    // starts Glance through its task, retrying until the main window exists (a start right after the old
+    // one ended can be dropped while the task still counts as running). No console window.
+    if let Some(i) = args.iter().position(|a| a == "--relaunch") {
+        let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { let _ = WaitForSingleObject(h, 20_000); let _ = CloseHandle(h); }
+        }
+        let title = win::wide(app::MAIN_TITLE);
+        for n in 0..15 {
+            if unsafe { FindWindowW(win::CLASS, PCWSTR(title.as_ptr())) }.map(|h| !h.is_invalid()).unwrap_or(false) { log(&format!("relaunch: Glance running after {n} tries")); return; }
+            let ok = elevate::schtasks(&["/Run", "/TN", "Glance"]);
+            if n == 0 || !ok { log(&format!("relaunch: schtasks /Run Glance -> {ok}")); }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        log("relaunch: Glance did not start");
+        return;
+    }
     // glance.exe --mouse-diag <file>: mouse settings dump only, no window (read-only).
     if let Some(i) = args.iter().position(|a| a == "--mouse-diag") {
         let _ = std::fs::write(args.get(i + 1).map(String::as_str).unwrap_or("mouse-diag.txt"), glance_mouse::diag());

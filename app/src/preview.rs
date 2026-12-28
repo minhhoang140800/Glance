@@ -107,6 +107,7 @@ fn mouse_pages(dir: &std::path::Path) -> Result<(), String> {
         mice: mice.into_iter().map(|m| crate::mouse::Live { mouse: m, active: 0, status: glance_mouse::Status { battery: Some(90), charging: Some(false), profile: Some(0) }, error: None }).collect(),
         scanned: true,
         imports: Vec::new(),
+        keyboards: Vec::new(),
     };
     for (name, sel, tab) in [("mouse-g304", 0, 0), ("mouse-vxe", 1, 1)] {
         render(&dir.join(format!("{name}.png")), 584.0, 1260.0, |c| { crate::settings::preview_mouse(c, &cfg, &st, sel, tab); })?;

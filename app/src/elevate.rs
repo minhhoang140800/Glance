@@ -21,7 +21,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
-fn schtasks(args: &[&str]) -> bool {
+pub fn schtasks(args: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("schtasks.exe")
         .args(args)

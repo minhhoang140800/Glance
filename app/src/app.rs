@@ -970,20 +970,15 @@ impl App {
                         Ok((exe, outcome))
                     });
                 match light {
-                    Ok((_, glance_update::LightOutcome::Updated { registry_error })) => {
+                    Ok((exe, glance_update::LightOutcome::Updated { registry_error })) => {
                         if let Some(err) = registry_error {
                             crate::log(&format!("update: {err}"));
                         }
                         crate::log(&format!("update: light update to {}", rel.version));
-                        // Like the installer path: a detached task waits for this process to end, then starts
-                        // the new exe through the Glance task (IgnoreNew would drop a start while we still run).
-                        let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
-                            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-                        let args = format!(
-                            "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Wait-Process -Id {} -Timeout 20 -ErrorAction SilentlyContinue; schtasks.exe /Run /TN Glance\"",
-                            std::process::id()
-                        );
-                        match crate::elevate::run_detached(&ps, &args) {
+                        // A detached task runs the new exe with --relaunch: it waits for this process to end, then
+                        // starts Glance through its task (retrying), without any console window.
+                        let args = format!("--relaunch {}", std::process::id());
+                        match crate::elevate::run_detached(&exe, &args) {
                             Ok(_) => {
                                 *st.lock().unwrap() = UpdateState::Installing;
                                 post();
@@ -1005,11 +1000,8 @@ impl App {
             let r = glance_update::download(&rel, &mut progress).and_then(|path| {
                 crate::log(&format!("update: downloaded {}, starting installer", path.display()));
                 if crate::elevate::is_elevated() {
-                    // cmd waits for setup (start /wait: setup is a GUI program), then starts Glance through its task, even if the
-                    // installer's own restart step did not run.
-                    let cmd = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\cmd.exe");
-                    let args = format!("/c \"start \"\" /wait \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK & schtasks.exe /Run /TN Glance\"", path.display());
-                    crate::elevate::run_detached(&cmd, &args)
+                    // The setup runs straight from the task (no cmd window); its [Run] step starts Glance again.
+                    crate::elevate::run_detached(&path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCHECK")
                 } else {
                     glance_update::launch_installer(&path)
                 }

@@ -29,12 +29,23 @@ pub struct State {
     pub scanned: bool,
     /// Settings read from a mouse seen for the first time: (key, name, one per onboard slot).
     pub imports: Vec<(String, String, Vec<glance_mouse::Settings>)>,
+    /// Keyboards whose lighting Glance sets, with what they show now.
+    pub keyboards: Vec<KbdLive>,
+}
+
+#[derive(Clone, Debug)]
+pub struct KbdLive {
+    pub kb: glance_mouse::akko::Keyboard,
+    pub light: Option<glance_mouse::akko::Light>,
+    pub error: Option<String>,
 }
 
 enum Cmd {
     Scan,
     /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it.
     Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
+    /// New lighting for keyboard `key`.
+    Light { key: String, light: glance_mouse::akko::Light },
 }
 
 pub struct Mice {
@@ -116,6 +127,8 @@ impl Mice {
     }
 
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
+
+    pub fn set_light(&self, key: &str, light: glance_mouse::akko::Light) { let _ = self.tx.send(Cmd::Light { key: key.to_string(), light }); }
 
     pub fn snapshot(&self) -> State { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -207,6 +220,17 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
         }
         match cmd {
             Some(Cmd::Scan) => { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
+            Some(Cmd::Light { key, light }) => {
+                let kb = state.lock().unwrap().keyboards.iter().find(|k| k.kb.key == key).map(|k| k.kb.clone());
+                if let Some(kb) = kb {
+                    let r = locked(|| glance_mouse::akko::write_light(&kb, &light).and_then(|_| glance_mouse::akko::read_light(&kb)));
+                    if let Err(e) = &r { crate::log(&format!("keyboard {}: lighting not set: {e}", kb.name)); }
+                    let mut st = state.lock().unwrap();
+                    if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb.key == key) { match r { Ok(l) => { k.light = Some(l); k.error = None; } Err(e) => k.error = Some(e) } }
+                    drop(st);
+                    post(main);
+                }
+            }
             Some(Cmd::Apply { key, profile, s, store }) => {
                 let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());
                 wanted.insert(key.clone(), (profile, s.clone()));
@@ -288,7 +312,13 @@ fn apply(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, st
 
 fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String, (usize, glance_mouse::Settings)>, main: isize) {
     let found = locked(glance_mouse::scan);
+    let kbs: Vec<KbdLive> = locked(|| glance_mouse::scan_keyboards().into_iter().map(|kb| {
+        let r = glance_mouse::akko::read_light(&kb);
+        KbdLive { kb, light: r.as_ref().ok().copied(), error: r.err() }
+    }).collect());
     let mut st = state.lock().unwrap();
+    for k in &kbs { if !st.keyboards.iter().any(|o| o.kb.key == k.kb.key) { crate::log(&format!("keyboard found: {} [{}] firmware {}", k.kb.name, k.kb.key, k.kb.firmware)); } }
+    st.keyboards = kbs;
     let before: Vec<String> = st.mice.iter().map(|l| l.mouse.key.clone()).collect();
     let mut mice = Vec::new();
     let mut fresh = Vec::new();
