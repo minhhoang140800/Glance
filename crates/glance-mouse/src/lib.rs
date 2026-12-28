@@ -84,6 +84,9 @@ pub struct Settings {
     /// DPI stages (factory), Some((modifiers, HID usage)) = that key (bit 0 Ctrl, 1 Shift, 2 Alt,
     /// 3 Win). Read back the same way.
     pub dpi_button: Option<(u8, u8)>,
+    /// Logitech G: "middle" / "back" / "forward" stored in the mouse as a key or shortcut (same format
+    /// as `dpi_button`), so it works without any software; absent = the plain button.
+    pub button_keys: BTreeMap<String, (u8, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,3 +198,9 @@ pub fn demo_mice() -> Vec<Mouse> {
 
 /// Keyboards whose lighting Glance can set (Akko on RoYuan firmware).
 pub fn scan_keyboards() -> Vec<akko::Keyboard> { akko::scan(&hid::enumerate()) }
+
+/// Whether the receiver or cable `m` was found on is still plugged in (the mouse itself may be asleep).
+pub fn present(m: &Mouse) -> bool {
+    let path = match &m.dev { DevRef::Hidpp { path, .. } | DevRef::Atk { path, .. } => path };
+    hid::enumerate().iter().any(|c| &c.path == path)
+}

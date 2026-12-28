@@ -26,7 +26,10 @@ type FeatKey = (Vec<u16>, u8, u16);
 /// lookup is a round trip to the mouse. Cleared by `scan`.
 static FEATS: std::sync::Mutex<Option<std::collections::HashMap<FeatKey, Option<u8>>>> = std::sync::Mutex::new(None);
 /// Mice already switched to onboard mode with Glance's buttons, and the DPI-button value written.
-static TAKEN: std::sync::Mutex<Option<std::collections::HashMap<String, Option<(u8, u8)>>>> = std::sync::Mutex::new(None);
+static TAKEN: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// What the button part of a profile looks like, to skip rewriting it when nothing changed.
+fn buttons_sig(s: &Settings) -> String { format!("{:?}{:?}", s.dpi_button, s.button_keys) }
 
 impl Hidpp {
     fn open(path: &[u16], idx: u8) -> Option<Hidpp> {
@@ -249,7 +252,10 @@ fn bindings(d: &[u8]) -> std::collections::BTreeMap<String, String> {
 /// Plain middle / back / forward and the chosen DPI-button action (button 6 of G mice).
 fn set_buttons(d: &mut [u8], s: &Settings) {
     if !s.std_buttons { return; }
-    for (i, _, mask) in BTN_NAMES { d[32 + 4 * i..36 + 4 * i].copy_from_slice(&[0x80, 0x01, 0x00, mask]); }
+    for (i, name, mask) in BTN_NAMES {
+        let b = match s.button_keys.get(name) { Some((m, u)) => [0x80, 0x02, *m, *u], None => [0x80, 0x01, 0x00, mask] };
+        d[32 + 4 * i..36 + 4 * i].copy_from_slice(&b);
+    }
     let dpi = match s.dpi_button { None => [0x90, 0x05, 0x00, 0x00], Some((m, u)) => [0x80, 0x02, m, u] };
     d[32 + 4 * 5..36 + 4 * 5].copy_from_slice(&dpi);
 }
@@ -329,7 +335,7 @@ pub fn write(m: &Mouse, s: &Settings) -> Result<(), String> {
             // Reload the profile so the new stages and buttons take effect now (it resets the
             // live DPI to the default stage, so the live values go again).
             let _ = h.call(ob.f, 3, &[(ob.sector >> 8) as u8, ob.sector as u8]);
-            if s.std_buttons { TAKEN.lock().unwrap().get_or_insert_with(Default::default).insert(m.key.clone(), s.dpi_button); }
+            if s.std_buttons { TAKEN.lock().unwrap().get_or_insert_with(Default::default).insert(m.key.clone(), buttons_sig(s)); }
             return live(&h, s);
         }
     }
@@ -339,7 +345,7 @@ pub fn write(m: &Mouse, s: &Settings) -> Result<(), String> {
 /// Onboard mode (the mouse uses its stored profile and buttons; host mode is G HUB's) and, when
 /// asked, plain middle / back / forward buttons in that profile (written once).
 fn take_over(h: &Hidpp, key: &str, s: &Settings) -> Result<(), String> {
-    if s.std_buttons && TAKEN.lock().unwrap().as_ref().and_then(|m| m.get(key)) == Some(&s.dpi_button) { return Ok(()); }
+    if s.std_buttons && TAKEN.lock().unwrap().as_ref().and_then(|m| m.get(key)) == Some(&buttons_sig(s)) { return Ok(()); }
     let Ok(ob) = onboard(h) else { return Ok(()) };
     if h.call(ob.f, 2, &[]).map(|p| p[0]).unwrap_or(1) != 1 { h.call(ob.f, 1, &[1])?; }
     if s.std_buttons {
@@ -356,7 +362,7 @@ fn take_over(h: &Hidpp, key: &str, s: &Settings) -> Result<(), String> {
             let _ = h.call(ob.f, 3, &[(ob.sector >> 8) as u8, ob.sector as u8]);
         }
     }
-    if s.std_buttons { TAKEN.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string(), s.dpi_button); }
+    if s.std_buttons { TAKEN.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string(), buttons_sig(s)); }
     Ok(())
 }
 

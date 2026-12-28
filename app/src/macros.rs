@@ -221,11 +221,28 @@ fn start() {
         let (idtx, idrx) = channel();
         std::thread::spawn(move || unsafe {
             let _ = idtx.send(GetCurrentThreadId());
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), Some(crate::win::hinstance()), 0);
-            if let Err(e) = &hook { crate::log(&format!("mouse hook failed: {e}")); return; }
-            if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), Some(crate::win::hinstance()), 0) { crate::log(&format!("F13 hook failed: {e}")); }
+            // Windows silently drops a low-level hook that answers too slowly (busy machine), and the
+            // buttons fall back to back / forward. This thread only runs the hooks, at high priority,
+            // and puts them in again every 15 s.
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            let install = || {
+                let m = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), Some(crate::win::hinstance()), 0);
+                if let Err(e) = &m { crate::log(&format!("mouse hook failed: {e}")); }
+                let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), Some(crate::win::hinstance()), 0);
+                if let Err(e) = &k { crate::log(&format!("F13 hook failed: {e}")); }
+                (m.ok(), k.ok())
+            };
+            let mut hooks = install();
+            let _ = SetTimer(None, 0, 15_000, None);
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_TIMER {
+                    if let Some(h) = hooks.0 { let _ = UnhookWindowsHookEx(h); }
+                    if let Some(h) = hooks.1 { let _ = UnhookWindowsHookEx(h); }
+                    hooks = install();
+                }
+            }
         });
         idrx.recv().unwrap_or(0)
     });
@@ -294,9 +311,16 @@ fn player(rx: std::sync::mpsc::Receiver<(usize, bool)>) {
                 }
             });
         } else if let [Step::Combo { mods, key }] = b.steps.as_slice() {
-            // A single combo behaves like the key itself: down with the button, up with it.
-            combo(mods, *key, true, false);
-            held[s] = Some((mods.clone(), *key));
+            if mods.is_empty() {
+                // A single key behaves like the key itself: down with the button, up with it.
+                combo(mods, *key, true, false);
+                held[s] = Some((mods.clone(), *key));
+            } else {
+                // A shortcut (Ctrl+V...) is tapped at once, like G HUB does. Held with the button,
+                // Ctrl stayed down long enough for other input (arrows sent by an IME such as EVKey)
+                // to become Ctrl+arrow, which jumps to the edge of a sheet.
+                combo(mods, *key, true, true);
+            }
         } else {
             let b = b.clone();
             std::thread::spawn(move || play(&b.steps, &AtomicBool::new(false)));

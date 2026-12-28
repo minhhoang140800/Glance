@@ -94,7 +94,13 @@ pub struct Mice {
 pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
     // Glance plays the button bindings itself, so the mouse sends plain buttons.
     let dpi_button = if p.dpi_button.keys.trim().is_empty() { None } else { Some(dpi_direct(&p.dpi_button).unwrap_or((0, F13_USAGE))) };
-    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, dpi_button, ..Default::default() }
+    // Logitech G mice store a single key or shortcut themselves (works without Glance, no hook);
+    // other mice ignore this and Glance plays the binding.
+    let mut button_keys = std::collections::BTreeMap::new();
+    for (name, b) in [("middle", &p.middle), ("back", &p.back), ("forward", &p.forward)] {
+        if !b.keys.trim().is_empty() { if let Some(k) = dpi_direct(b) { button_keys.insert(name.to_string(), k); } }
+    }
+    glance_mouse::Settings { dpi: p.dpi.clone(), stage: p.stage, rate: p.rate, colors: p.colors.clone(), options: p.options.clone(), std_buttons: true, dpi_button, button_keys, ..Default::default() }
 }
 
 /// The DPI button sends this key when its binding needs Glance (sequence, repeat, text...); the
@@ -192,6 +198,11 @@ impl Mice {
     }
 
     /// Button bindings of the profile in use on the first connected, configured mouse.
+    /// Family of the mouse whose bindings are in use (see `bindings`).
+    pub fn bindings_family(&self, cfg: &crate::config::Config) -> Option<glance_mouse::Family> {
+        self.snapshot().mice.iter().find(|l| cfg.mouse(&l.mouse.key).is_some()).map(|l| l.mouse.family)
+    }
+
     pub fn bindings(&self, cfg: &crate::config::Config) -> Option<MouseProfile> {
         let st = self.snapshot();
         st.mice.iter().find_map(|l| cfg.mouse(&l.mouse.key).and_then(|m| m.profiles.get(self.wanted(cfg, &l.mouse.key)).cloned()))
@@ -431,6 +442,11 @@ fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String
         let active = match old { Some(l) if before.contains(&m.key) && l.mouse.link == m.link => l.active, _ => usize::MAX };
         if active == usize::MAX { fresh.push(m.clone()); }
         mice.push(Live { mouse: m, active, status: Default::default(), error: None });
+    }
+    // A mouse that did not answer (asleep) while its receiver or cable is still plugged in stays:
+    // dropping it cleared the button bindings until the next scan found it again.
+    for l in &st.mice {
+        if !mice.iter().any(|n| n.mouse.key == l.mouse.key) && glance_mouse::present(&l.mouse) { mice.push(l.clone()); }
     }
     st.mice = mice;
     st.scanned = true;

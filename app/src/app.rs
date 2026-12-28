@@ -1361,7 +1361,10 @@ impl App {
         use crate::config::MButton::*;
         // A DPI-button key the mouse sends by itself needs no macro.
         let dpi = pick(Dpi).filter(|b| crate::mouse::dpi_direct(b).is_none());
-        crate::macros::set(self.main, [(Middle, pick(Middle)), (Back, pick(Back)), (Forward, pick(Forward)), (Dpi, dpi)]);
+        // On a Logitech G mouse a single key or shortcut lives in the mouse: no software binding.
+        let onboard = self.mice.bindings_family(&self.cfg) == Some(glance_mouse::Family::Logitech);
+        let soft = |b: crate::config::MButton| pick(b).filter(|x| !(onboard && crate::mouse::dpi_direct(x).is_some()));
+        crate::macros::set(self.main, [(Middle, soft(Middle)), (Back, soft(Back)), (Forward, soft(Forward)), (Dpi, dpi)]);
     }
 
     fn toggle_panel_hotkey(&mut self) {
