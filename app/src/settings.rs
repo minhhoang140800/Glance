@@ -91,6 +91,7 @@ enum Cmd {
     DevTab(usize, Option<usize>),
     BtnSel(MButton),
     BindTab(u8),
+    BindMenu(MButton),
     BindSet(MButton, String),
     BindCapture(MButton),
     BindRecord(MButton),
@@ -1058,7 +1059,7 @@ fn run(app: &mut App, cmd: Cmd) {
             app.apply_mouse(None);
             changed = false;
         }
-        c @ (Cmd::BtnSel(_) | Cmd::BindTab(_) | Cmd::BindSet(..) | Cmd::BindCapture(_) | Cmd::BindRecord(_) | Cmd::BindStepRemove(..) | Cmd::BindDelayAdd(_) | Cmd::BindDelayCycle(..) | Cmd::BindTextAdd(_) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
+        c @ (Cmd::BtnSel(_) | Cmd::BindTab(_) | Cmd::BindMenu(_) | Cmd::BindSet(..) | Cmd::BindCapture(_) | Cmd::BindRecord(_) | Cmd::BindStepRemove(..) | Cmd::BindDelayAdd(_) | Cmd::BindDelayCycle(..) | Cmd::BindTextAdd(_) | Cmd::MouseTab(_) | Cmd::MouseStage(_) | Cmd::MouseDpiEdit(_) | Cmd::MouseDpiAdd | Cmd::MouseDpiRemove | Cmd::MouseRate(_) | Cmd::MouseOpt(..) | Cmd::MouseColor(_)
             | Cmd::MouseRepeat(_) | Cmd::MouseInterval(..) | Cmd::MouseAppAdd | Cmd::MouseAppQuick(_) | Cmd::MouseAppRemove(_) | Cmd::MouseRescan) => {
             run_mouse(app, c);
             changed = false;
@@ -1311,14 +1312,42 @@ fn paint_mouse(x: &mut Ctx, cfg: &crate::config::Config, st: &crate::mouse::Stat
     buttons_section(x, p, &mc.key, v, cx, cw, y, field_rect)
 }
 
-/// Ready-made assignments: (label, binding).
-const COMMANDS: [(&str, &str); 22] = [
-    ("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), ("Cut", "Ctrl+X"), ("Undo", "Ctrl+Z"), ("Redo", "Ctrl+Y"), ("Select all", "Ctrl+A"),
-    ("Print Screen", "PrintScreen"), ("Capture region", "Capture"), ("Enter", "Enter"), ("Escape", "Esc"),
-    ("Switch app", "Alt+Tab"), ("Task view", "Win+Tab"), ("Show desktop", "Win+D"),
-    ("Volume up", "VolumeUp"), ("Volume down", "VolumeDown"), ("Mute", "Mute"), ("Play / pause", "PlayPause"),
-    ("Next track", "Next"), ("Previous track", "Prev"), ("Left click", "Click"), ("Right click", "RightClick"), ("Double click", "Click, Click"),
+/// Ready-made assignments by group: (group, [(label, binding)]).
+const GROUPS: [(&str, &[(&str, &str)]); 6] = [
+    ("Edit", &[("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), ("Cut", "Ctrl+X"), ("Undo", "Ctrl+Z"), ("Redo", "Ctrl+Y"), ("Select all", "Ctrl+A")]),
+    ("Screenshot", &[("Print Screen", "PrintScreen"), ("Capture region", "Capture")]),
+    ("Windows", &[("Switch app", "Alt+Tab"), ("Task view", "Win+Tab"), ("Show desktop", "Win+D")]),
+    ("Media", &[("Volume up", "VolumeUp"), ("Volume down", "VolumeDown"), ("Mute", "Mute"), ("Play / pause", "PlayPause"), ("Next track", "Next"), ("Previous track", "Prev")]),
+    ("Mouse", &[("Left click", "Click"), ("Right click", "RightClick"), ("Double click", "Click, Click")]),
+    ("Keys", &[("Enter", "Enter"), ("Escape", "Esc")]),
 ];
+
+/// Every ready-made assignment, flat.
+static COMMANDS: std::sync::LazyLock<Vec<(&'static str, &'static str)>> = std::sync::LazyLock::new(|| GROUPS.iter().flat_map(|(_, l)| l.iter().copied()).collect());
+
+/// Popup menu of the ready-made assignments at the cursor; Some(binding) when one was picked
+/// ("" = the button's default).
+fn command_menu(owner: HWND, b: MButton) -> Option<String> {
+    unsafe {
+        let root = CreatePopupMenu().ok()?;
+        let add = |m: HMENU, id: usize, text: &str| { let t = win::wide(text); let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(t.as_ptr())); };
+        add(root, 1, default_label(b));
+        let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+        let mut id = 2usize;
+        let mut ids = Vec::new();
+        for (group, items) in GROUPS {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            for (label, keys) in items.iter() { add(sub, id, label); ids.push((id, *keys)); id += 1; }
+            let t = win::wide(group);
+            let _ = AppendMenuW(root, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        }
+        let (x, y) = win::cursor();
+        let _ = SetForegroundWindow(owner);
+        let picked = TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, owner, None).0 as usize;
+        let _ = DestroyMenu(root);
+        match picked { 0 => None, 1 => Some(String::new()), n => ids.iter().find(|(i, _)| *i == n).map(|(_, k)| k.to_string()) }
+    }
+}
 
 fn default_label(b: MButton) -> &'static str {
     match b { MButton::Dpi => "Cycle DPI", MButton::Middle => "Middle click", MButton::Back => "Back", MButton::Forward => "Forward" }
@@ -1407,84 +1436,72 @@ fn buttons_section(x: &mut Ctx, p: &crate::config::MouseProfile, key: &str, v: M
     // Assignment of the selected button.
     let bsel = if v.btn == MButton::Dpi && !logi { MButton::Middle } else { v.btn };
     let bind = p.bind(bsel);
-    x.c.text(bsel.label(), R::new(cx, y, 200.0, 30.0), Font::Label, TEXT, Align::Left);
-    let tabs = [("Commands", 0u8), ("Keys", 1), ("Macro", 2)];
-    let mut tx = cx + cw - 3.0 * 96.0 - 2.0 * 6.0;
-    for (name, i) in tabs { x.button(R::new(tx, y, 96.0, 30.0), name, Cmd::BindTab(i), v.bind_tab == i, ""); tx += 102.0; }
-    y += 42.0;
     let keys = bind.keys.trim().to_string();
-    match v.bind_tab {
-        0 => {
-            let mut items: Vec<(String, String)> = vec![(default_label(bsel).to_string(), String::new())];
-            items.extend(COMMANDS.iter().map(|(l, k)| (l.to_string(), k.to_string())));
-            let mut px = cx;
-            for (label, k) in items {
-                let w = (24.0 + label.chars().count() as f32 * 7.0).max(64.0);
-                if px + w > cx + cw { px = cx; y += 38.0; }
-                x.button(R::new(px, y, w, 30.0), &label, Cmd::BindSet(bsel, k.clone()), keys.eq_ignore_ascii_case(&k), "");
-                px += w + 6.0;
-            }
-            y += 42.0;
+    // One row: what the button does, then pick a command, record keys, or open the macro steps.
+    x.c.text(bsel.label(), R::new(cx, y, 200.0, 20.0), Font::Small, MUTED, Align::Left);
+    y += 22.0;
+    let capturing = v.capture == Some((bsel, false));
+    let single = matches!(crate::macros::parse(&keys).as_deref(), Ok([crate::macros::Step::Combo { .. }]) | Ok([crate::macros::Step::Capture]) | Ok([crate::macros::Step::Click(_)]));
+    let macro_open = v.bind_tab == 2 || bind.repeat || (!keys.is_empty() && !single && COMMANDS.iter().all(|(_, c)| !c.eq_ignore_ascii_case(&keys)));
+    let bw = [118.0, 100.0, 76.0];
+    let fw = cw - bw.iter().sum::<f32>() - 3.0 * 6.0;
+    let fr = R::new(cx, y, fw, 32.0);
+    x.c.fill(fr, 8.0, if capturing { 0x0E0F14 } else { CARD });
+    x.c.stroke(fr, 8.0, if capturing { MINT } else { LINE }, 1.0);
+    let t = if capturing { "Press the keys…".to_string() } else { bind_label(bsel, bind) };
+    x.c.text(&t, R::new(fr.x + 12.0, fr.y, fr.w - 24.0, fr.h), Font::Label, TEXT, Align::Left);
+    let mut bx = cx + fw + 6.0;
+    x.button(R::new(bx, y + 1.0, bw[0], 30.0), "Commands ▾", Cmd::BindMenu(bsel), false, "");
+    bx += bw[0] + 6.0;
+    x.button(R::new(bx, y + 1.0, bw[1], 30.0), if capturing { "Cancel" } else { "Record keys" }, Cmd::BindCapture(bsel), capturing, "Press a key or combination; Esc cancels");
+    bx += bw[1] + 6.0;
+    x.button(R::new(bx, y + 1.0, bw[2], 30.0), "Macro", Cmd::BindTab(2), macro_open, "Several steps, pauses, text, repeat while held");
+    y += 42.0;
+    if !macro_open { return y; }
+    let steps = crate::macros::split(&keys);
+    let mut px = cx;
+    for (i, st) in steps.iter().enumerate() {
+        let delay = st.to_ascii_lowercase().ends_with("ms") && st[..st.len() - 2].trim().parse::<u32>().is_ok();
+        let label = crate::config::short(st, 18);
+        let w = 44.0 + label.chars().count() as f32 * 7.0;
+        if px + w > cx + cw { px = cx; y += 38.0; }
+        let r = R::new(px, y, w, 30.0);
+        if delay {
+            let id = x.id(Cmd::BindDelayCycle(bsel, i));
+            x.c.fill(r, 8.0, if x.hot(id) { CARD_HOVER } else { 0x171A20 });
+            x.c.stroke(r, 8.0, LINE, 1.0);
+            x.hits.push(Hit { id, r: R::new(r.x, r.y, r.w - 26.0, r.h), tip: "Change the pause".into(), focusable: true });
+        } else {
+            x.c.fill(r, 8.0, CARD_HOVER);
         }
-        1 => {
-            let capturing = v.capture == Some((bsel, false));
-            let single = matches!(crate::macros::parse(&keys).as_deref(), Ok([crate::macros::Step::Combo { .. }]));
-            let r = R::new(cx, y, cw, 44.0);
-            let id = x.id(Cmd::BindCapture(bsel));
-            x.c.fill(r, 9.0, if capturing { 0x0E0F14 } else if x.hot(id) { CARD_HOVER } else { CARD });
-            x.c.stroke(r, 9.0, if capturing { MINT } else { LINE }, 1.0);
-            let t = if capturing { "Press the keys…".to_string() } else if single { keys.clone() } else { "Click, then press a key or combination".to_string() };
-            x.c.text(&t, r, Font::Label, if capturing || single { TEXT } else { MUTED }, Align::Center);
-            x.hits.push(Hit { id, r, tip: "Esc stops".into(), focusable: true });
-            y += 56.0;
-        }
-        _ => {
-            let steps = crate::macros::split(&keys);
-            let mut px = cx;
-            if steps.is_empty() { x.c.text("No steps", R::new(cx, y, 200.0, 30.0), Font::Small, MUTED, Align::Left); px = cx + 80.0; }
-            for (i, st) in steps.iter().enumerate() {
-                let delay = st.to_ascii_lowercase().ends_with("ms") && st[..st.len() - 2].trim().parse::<u32>().is_ok();
-                let label = crate::config::short(st, 18);
-                let w = 44.0 + label.chars().count() as f32 * 7.0;
-                if px + w > cx + cw { px = cx; y += 38.0; }
-                let r = R::new(px, y, w, 30.0);
-                if delay {
-                    let id = x.id(Cmd::BindDelayCycle(bsel, i));
-                    x.c.fill(r, 8.0, if x.hot(id) { CARD_HOVER } else { 0x171A20 });
-                    x.c.stroke(r, 8.0, LINE, 1.0);
-                    x.hits.push(Hit { id, r: R::new(r.x, r.y, r.w - 26.0, r.h), tip: "Change the pause".into(), focusable: true });
-                } else {
-                    x.c.fill(r, 8.0, CARD_HOVER);
-                }
-                x.c.text(&label, R::new(r.x + 10.0, r.y, r.w - 34.0, r.h), Font::Small, if delay { MUTED } else { TEXT }, Align::Left);
-                x.icon_button(R::new(r.right() - 26.0, r.y + 3.0, 22.0, 24.0), Icon::Close, Cmd::BindStepRemove(bsel, i), "Remove", true);
-                px += w + 6.0;
-            }
-            y += 42.0;
-            let recording = v.capture == Some((bsel, true));
-            x.button(R::new(cx, y, 96.0, 30.0), if recording { "Stop" } else { "Record" }, Cmd::BindRecord(bsel), recording, "Each key or combination you press becomes a step");
-            x.button(R::new(cx + 104.0, y, 90.0, 30.0), "+ Pause", Cmd::BindDelayAdd(bsel), false, "");
-            x.button(R::new(cx + 202.0, y, 90.0, 30.0), "+ Text", Cmd::BindTextAdd(bsel), false, "");
-            y += 40.0;
-            if v.field == Some(Field::Text(bsel)) {
-                let fr = R::new(cx, y, cw, 32.0);
-                x.c.fill(fr, 6.0, 0x0E0F14);
-                x.c.stroke(fr, 6.0, MINT, 1.0);
-                *field_rect = Some(R::new(fr.x + 8.0, fr.y + 4.0, fr.w - 16.0, fr.h - 8.0));
-                y += 40.0;
-            }
-        }
+        x.c.text(&label, R::new(r.x + 10.0, r.y, r.w - 34.0, r.h), Font::Small, if delay { MUTED } else { TEXT }, Align::Left);
+        x.icon_button(R::new(r.right() - 26.0, r.y + 3.0, 22.0, 24.0), Icon::Close, Cmd::BindStepRemove(bsel, i), "Remove", true);
+        px += w + 6.0;
     }
-    // Repeat while held (any assignment).
-    x.check(cx + 4.0, y + ROW / 2.0, bind.repeat, Cmd::MouseRepeat(bsel), "Repeat while held");
-    x.c.text("Repeat while held", R::new(cx + 30.0, y, 200.0, ROW), Font::Label, TEXT, Align::Left);
+    // Step tools on the same line when they fit.
+    let recording = v.capture == Some((bsel, true));
+    let tools = 96.0 + 90.0 + 90.0 + 12.0;
+    if px + tools > cx + cw { px = cx; if !steps.is_empty() { y += 38.0; } }
+    x.button(R::new(px, y, 96.0, 30.0), if recording { "Stop" } else { "Record" }, Cmd::BindRecord(bsel), recording, "Each key or combination you press becomes a step");
+    x.button(R::new(px + 102.0, y, 90.0, 30.0), "+ Pause", Cmd::BindDelayAdd(bsel), false, "");
+    x.button(R::new(px + 198.0, y, 90.0, 30.0), "+ Text", Cmd::BindTextAdd(bsel), false, "");
+    y += 38.0;
+    if v.field == Some(Field::Text(bsel)) {
+        let fr = R::new(cx, y, cw, 32.0);
+        x.c.fill(fr, 6.0, 0x0E0F14);
+        x.c.stroke(fr, 6.0, MINT, 1.0);
+        *field_rect = Some(R::new(fr.x + 8.0, fr.y + 4.0, fr.w - 16.0, fr.h - 8.0));
+        y += 40.0;
+    }
+    x.check(cx + 4.0, y + 20.0, bind.repeat, Cmd::MouseRepeat(bsel), "Repeat while held");
+    x.c.text("Repeat while held", R::new(cx + 30.0, y, 200.0, 40.0), Font::Label, TEXT, Align::Left);
     if bind.repeat {
         let sx = cx + cw - 122.0;
-        x.icon_button(R::new(sx, y + 10.0, 28.0, 28.0), Icon::Down, Cmd::MouseInterval(bsel, -10), "Faster", bind.interval_ms > 10);
-        x.c.text(&format!("{} ms", bind.interval_ms), R::new(sx + 28.0, y, 66.0, ROW), Font::Label, TEXT, Align::Center);
-        x.icon_button(R::new(sx + 94.0, y + 10.0, 28.0, 28.0), Icon::Up, Cmd::MouseInterval(bsel, 10), "Slower", bind.interval_ms < 1000);
+        x.icon_button(R::new(sx, y + 6.0, 28.0, 28.0), Icon::Down, Cmd::MouseInterval(bsel, -10), "Faster", bind.interval_ms > 10);
+        x.c.text(&format!("{} ms", bind.interval_ms), R::new(sx + 28.0, y, 66.0, 40.0), Font::Label, TEXT, Align::Center);
+        x.icon_button(R::new(sx + 94.0, y + 6.0, 28.0, 28.0), Icon::Up, Cmd::MouseInterval(bsel, 10), "Slower", bind.interval_ms < 1000);
     }
-    y + ROW
+    y + 44.0
 }
 
 /// A key or combination pressed while Settings captures for a button.
@@ -1597,7 +1614,7 @@ fn mouse_saved(app: &mut App, m: usize) {
 fn run_mouse(app: &mut App, cmd: Cmd) {
     match cmd {
         Cmd::BtnSel(b) => { let stop = app.settings.as_mut().map(|s| { s.btn_sel = b; s.close_rename(); s.bind_capture.take().is_some() }).unwrap_or(false); if stop { app.register_hotkeys(); } return; }
-        Cmd::BindTab(t) => { let stop = app.settings.as_mut().map(|s| { s.bind_tab = t; s.close_rename(); s.bind_capture.take().is_some() }).unwrap_or(false); if stop { app.register_hotkeys(); } return; }
+        Cmd::BindTab(t) => { let stop = app.settings.as_mut().map(|s| { s.bind_tab = if s.bind_tab == t { 0 } else { t }; s.close_rename(); s.bind_capture.take().is_some() }).unwrap_or(false); if stop { app.register_hotkeys(); } return; }
         Cmd::MouseTab(i) => { if let Some(s) = app.settings.as_mut() { s.mouse_tab = i; s.close_rename(); } app.apply_mouse(None); return; }
         Cmd::MouseRescan => { app.mice.rescan(); set_message(app, "Scanning…".into(), false); return; }
         _ => {}
@@ -1625,6 +1642,15 @@ fn run_mouse(app: &mut App, cmd: Cmd) {
                 if let Some(s) = app.settings.as_mut() { s.bind_capture = Some((b, record)); s.close_rename(); unsafe { let _ = SetFocus(Some(s.surface.hwnd)); } }
             }
             if let Some(s) = app.settings.as_ref() { win::invalidate(s.surface.hwnd); }
+            return;
+        }
+        Cmd::BindMenu(b) => {
+            let owner = app.settings.as_ref().map(|s| s.surface.hwnd).unwrap_or_default();
+            app.defer(move || {
+                if let Some(keys) = command_menu(owner, b) {
+                    with_app(|a| { if let Some((m, t)) = mouse_target(a) { a.cfg.mice[m].profiles[t].bind_mut(b).keys = keys; mouse_saved(a, m); } });
+                }
+            });
             return;
         }
         Cmd::BindTextAdd(b) => {
