@@ -622,6 +622,7 @@ pub fn read(m: &Mouse) -> Result<Settings, String> {
         };
         options.insert(option.id.clone(), value);
     }
+    let std_buttons = std_side_buttons(&io).unwrap_or(false);
     io.expect_profile(slot)?;
     Ok(Settings {
         dpi,
@@ -629,11 +630,39 @@ pub fn read(m: &Mouse) -> Result<Settings, String> {
         rate: system.rate,
         colors,
         options,
+        std_buttons,
         ..Default::default()
     })
 }
 
 type Changes = Vec<(u16, Vec<u8>)>;
+
+/// Button records (atk-control controller.py, same as ATK HUB): 4 bytes each, class, value1,
+/// value2, 0x55 - sum. Left 0x60, Right 0x64, Middle 0x68, Back 0x6c, Forward 0x70, bottom 0x74.
+/// Class 1 = mouse button (value1 01 left, 02 right, 04 middle, 08 back, 10 forward); ATK HUB also
+/// stores macros (6) and shortcuts (5) here, per onboard profile.
+const BACK_BUTTON: u16 = 0x006c;
+const FORWARD_BUTTON: u16 = 0x0070;
+
+fn button_record(class: u8, v1: u8, v2: u8) -> [u8; 4] { [class, v1, v2, CHECK.wrapping_sub(class.wrapping_add(v1).wrapping_add(v2))] }
+
+/// Plain Back / Forward (class 1, or class 0 = the slot's own default).
+fn std_side_buttons(io: &MouseIo) -> Result<bool, String> {
+    let back = io.data::<4>(BACK_BUTTON)?;
+    let fwd = io.data::<4>(FORWARD_BUTTON)?;
+    let ok = |r: [u8; 4], want: [u8; 4]| r == want || r == button_record(0, 0, 0);
+    Ok(ok(back, button_record(1, 0x08, 0)) && ok(fwd, button_record(1, 0x10, 0)))
+}
+
+/// Back and Forward become plain buttons again (Glance plays their bindings itself).
+fn plan_side_buttons(io: &MouseIo, changes: &mut Changes) -> Result<(), String> {
+    for (addr, v) in [(BACK_BUTTON, 0x08u8), (FORWARD_BUTTON, 0x10)] {
+        let want = button_record(1, v, 0);
+        let now = io.data::<4>(addr)?;
+        if now != want && now != button_record(0, 0, 0) { changes.push((addr, want.to_vec())); }
+    }
+    Ok(())
+}
 
 fn plan_dpi(
     io: &MouseIo,
@@ -885,6 +914,7 @@ pub fn write(m: &Mouse, s: &Settings) -> Result<(), String> {
         plan_colors(&io, s, &system, &mut changes)?;
     }
     plan_options(&io, m, s, &mut changes)?;
+    if s.std_buttons { plan_side_buttons(&io, &mut changes)?; }
     let count = s.dpi.len() as u8;
     if count != system.count && s.stage != system.stage {
         // The new count and stage must become valid together when shrinking.

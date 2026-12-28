@@ -176,6 +176,8 @@ pub fn from_settings(s: &glance_mouse::Settings, into: &mut MouseProfile) {
 fn same(m: &glance_mouse::Mouse, a: &glance_mouse::Settings, b: &glance_mouse::Settings) -> bool {
     a.dpi == b.dpi && a.stage == b.stage && a.rate == b.rate && (!m.caps.stage_colors || a.colors == b.colors)
         && m.caps.options.iter().all(|o| a.options.get(&o.id) == b.options.get(&o.id))
+        // ATK: a profile slot whose side buttons ATK HUB turned into a macro / shortcut is rewritten.
+        && (m.family != glance_mouse::Family::Atk || !b.std_buttons || a.std_buttons)
 }
 
 impl Mice {
