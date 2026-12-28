@@ -157,6 +157,12 @@ pub fn diag() -> String {
         s.push_str(&format!("  status {:?}\n", status(m)));
     }
     s.push_str(&logitech::diag_extra(&mice));
+    // Keyboards: identity and lighting only (reading the key map takes several seconds).
+    for k in akko::scan(&colls) { s.push_str(&format!("- keyboard {} [{}] firmware {} light {:?}\n", k.name, k.key, k.firmware, akko::read_light(&k))); }
+    // Devices Glance may support next (Leobog / SinoWealth 258A, Compx 3554 / 373B, ATK 320F, BIGBIG WON 413D).
+    for c in colls.iter().filter(|c| matches!(c.vid, 0x258A | 0x3554 | 0x413D | 0x373B | 0x320F)) {
+        s.push_str(&format!("  {:04X}:{:04X} mi={:?} page {:04X} usage {:04X} in {} out {} feat {}\n", c.vid, c.pid, c.interface(), c.page, c.usage, c.in_len, c.out_len, c.feat_len));
+    }
     s
 }
 

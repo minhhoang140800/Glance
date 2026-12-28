@@ -103,6 +103,17 @@ enum Cmd {
     BindMenu(MButton),
     MenuGroup(usize),
     KbdLight(usize, glance_mouse::akko::Light),
+    KbdView(u8),
+    KbdLayer(bool),
+    KbdKey(u8),
+    KbdBrush(u32),
+    KbdFill,
+    KbdSendPicture(usize),
+    KbdLoadKeys(usize),
+    KbdSaveKeys(usize),
+    KbdRecord,
+    KbdDefault(usize),
+    KbdSet(u8, glance_mouse::akko::KeyCode),
     MenuPick(MButton, String),
     BindSet(MButton, String),
     BindRecord(MButton),
@@ -155,7 +166,19 @@ pub struct Settings {
     last_key_at: Option<std::time::Instant>,
     /// Commands menu open for this button, and the group shown on its right.
     menu: Option<(MButton, usize)>,
+    /// Keyboard tab: index into the keyboards, colours (0) or keys (1), Fn layer, chosen key, brush
+    /// colour, recording a key, and the (layer, slot) pairs changed but not saved yet.
+    kbd_sel: Option<usize>,
+    kbd_view: u8,
+    kbd_fn: bool,
+    kbd_slot: Option<u8>,
+    kbd_brush: u32,
+    kbd_capture: bool,
+    kbd_pending: Vec<(bool, u8)>,
 }
+
+#[derive(Clone, Copy)]
+struct KbdView<'a> { view: u8, fn_layer: bool, slot: Option<u8>, brush: u32, capture: bool, pending: Option<&'a [(bool, u8)]> }
 
 impl Settings {
     pub fn create(app: &App) -> Settings {
@@ -166,7 +189,7 @@ impl Settings {
         };
         win::style_dark(hwnd, true);
         let _ = app;
-        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, first_show: true, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None }
+        Settings { surface: Surface::new(hwnd), page: 0, scroll: 0.0, content_h: 0.0, cmds: Vec::new(), capturing_key: None, rows: Vec::new(), row_drag: None, message: None, editor: None, rename: None, autostart: crate::elevate::autostart_enabled(), mouse_sel: usize::MAX, mouse_tab: 0, sized: false, first_show: true, dev_sel: 0, btn_sel: MButton::Middle, bind_tab: 0, bind_capture: None, last_key_at: None, menu: None, kbd_sel: None, kbd_view: 0, kbd_fn: false, kbd_slot: None, kbd_brush: STAGE_COLORS[6], kbd_capture: false, kbd_pending: Vec::new() }
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -434,6 +457,9 @@ fn paint(app: &mut App) {
     let field_open = st.rename.as_ref().map(|r| r.field);
     let (mouse_tab, dev_sel, btn_sel, bind_tab, bind_capture, menu) = (st.mouse_tab, st.dev_sel, st.btn_sel, st.bind_tab, st.bind_capture, st.menu);
     let mut menu_hot: Option<usize> = None;
+    let mut tab_kbd: Option<usize> = None;
+    let kbd_pending = st.kbd_pending.clone();
+    let kv = KbdView { view: st.kbd_view, fn_layer: st.kbd_fn, slot: st.kbd_slot, brush: st.kbd_brush, capture: st.kbd_capture, pending: None };
     let mut tab_mouse: Option<usize> = None;
     let mice = app.mice.snapshot();
     let last_app = app.mice.last_app.clone();
@@ -580,7 +606,8 @@ fn paint(app: &mut App) {
                     let t = &tabs[sel];
                     tab_mouse = t.mouse;
                     if let Some(i) = t.dev { y = device_card(&mut x, &cfg, &snap, i, renaming, &mut rename_rect, cx, cw, y); }
-                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { y = paint_keyboard(&mut x, ki, k, cx, cw, y); } }
+                    tab_kbd = t.kbd;
+                    if let Some(ki) = t.kbd { if let Some(k) = mice.keyboards.get(ki) { let kc = cfg.keyboards.iter().find(|c| c.key == k.kb.key); y = paint_keyboard(&mut x, ki, k, kc, KbdView { pending: Some(&kbd_pending), ..kv }, cx, cw, y); } }
                     if let Some(m) = t.mouse {
                         y += 8.0;
                         let v = MouseView { sel: m, tab: mouse_tab, field: field_open, btn: btn_sel, bind_tab, capture: bind_capture, menu };
@@ -716,7 +743,7 @@ fn paint(app: &mut App) {
     st.cmds = cmds;
     st.content_h = content_h;
     st.rows = rows;
-    if page == PAGE_DEVICES { st.mouse_sel = tab_mouse.unwrap_or(usize::MAX); }
+    if page == PAGE_DEVICES { st.mouse_sel = tab_mouse.unwrap_or(usize::MAX); st.kbd_sel = tab_kbd; }
     // Hovering a group shows its commands, and they stay while the pointer moves over to them.
     if let (Some(g), Some(m)) = (menu_hot, st.menu.as_mut()) { if m.1 != g { m.1 = g; win::invalidate(hwnd); } }
     if let Some((l, t)) = editor_rects { st.place_editor(l, t); }
@@ -847,6 +874,23 @@ pub fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u32;
+            if st.kbd_capture {
+                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                if !(down || vk == VK_SNAPSHOT.0 as u32) || (down && (lp.0 >> 30) & 1 == 1) { return Some(LRESULT(0)); }
+                if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU].iter().any(|k| k.0 as u32 == vk) { return Some(LRESULT(0)); }
+                st.kbd_capture = false;
+                app.register_hotkeys();
+                if vk == VK_ESCAPE.0 as u32 { win::invalidate(hwnd); return Some(LRESULT(0)); }
+                let key = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+                let mut mods = Vec::new();
+                if key(VK_LCONTROL) { mods.push(0xE0); } else if key(VK_RCONTROL) { mods.push(0xE4); }
+                if key(VK_LSHIFT) { mods.push(0xE1); } else if key(VK_RSHIFT) { mods.push(0xE5); }
+                if key(VK_LMENU) { mods.push(0xE2); } else if key(VK_RMENU) { mods.push(0xE6); }
+                if key(VK_LWIN) { mods.push(0xE3); } else if key(VK_RWIN) { mods.push(0xE7); }
+                if mods.len() > 1 { set_message(app, "The keyboard stores one modifier per key".into(), true); return Some(LRESULT(0)); }
+                match keycode_from_vk(vk as u16, &mods) { Some(c) => kbd_assign(app, c), None => set_message(app, "That key cannot be stored in the keyboard".into(), true) }
+                return Some(LRESULT(0));
+            }
             if let Some((b, rec)) = st.bind_capture {
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 if !(down || vk == VK_SNAPSHOT.0 as u32) || (down && (lp.0 >> 30) & 1 == 1) { return Some(LRESULT(0)); }
@@ -1099,6 +1143,10 @@ fn run(app: &mut App, cmd: Cmd) {
         Cmd::InstallUpdate => { app.install_update(); changed = false; }
         Cmd::AutoUpdate => app.cfg.auto_update_check = !app.cfg.auto_update_check,
         Cmd::OpenLogs => { let _ = crate::actions::open(&crate::config::Config::dir().to_string_lossy()); changed = false; }
+        c @ (Cmd::KbdView(_) | Cmd::KbdLayer(_) | Cmd::KbdKey(_) | Cmd::KbdBrush(_) | Cmd::KbdFill | Cmd::KbdSendPicture(_) | Cmd::KbdLoadKeys(_) | Cmd::KbdSaveKeys(_) | Cmd::KbdRecord | Cmd::KbdDefault(_) | Cmd::KbdSet(..)) => {
+            run_kbd(app, c);
+            changed = false;
+        }
         Cmd::KbdLight(i, l) => {
             // The worker writes it, reads it back and the page shows what the keyboard confirmed.
             if let Some(k) = app.mice.snapshot().keyboards.get(i) { app.mice.set_light(&k.kb, l); }
@@ -1851,34 +1899,59 @@ pub fn preview_mouse(c: &mut Canvas, cfg: &crate::config::Config, st: &crate::mo
     end
 }
 
-const KBD_WRITE: bool = true;
 
-/// Lighting of a keyboard tab: mode, brightness, speed, colour or rainbow. Returns the y below.
-fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, cx: f32, cw: f32, mut y: f32) -> f32 {
+/// Media keys a keyboard key can send: (label, consumer usage).
+const KBD_MEDIA: [(&str, u16); 6] = [("Play / pause", 0xCD), ("Next track", 0xB5), ("Previous track", 0xB6), ("Volume up", 0xE9), ("Volume down", 0xEA), ("Mute", 0xE2)];
+
+/// Name of a HID keyboard usage, in the app's key names.
+fn hid_name(u: u8) -> String {
+    match u {
+        0xE0 => "Ctrl".into(), 0xE1 => "Shift".into(), 0xE2 => "Alt".into(), 0xE3 => "Win".into(),
+        0xE4 => "Right Ctrl".into(), 0xE5 => "Right Shift".into(), 0xE6 => "Right Alt".into(), 0xE7 => "Right Win".into(),
+        0x53 => "Num Lock".into(), 0x54 => "Num /".into(), 0x55 => "Num *".into(), 0x56 => "Num -".into(), 0x57 => "Num +".into(), 0x58 => "Num Enter".into(),
+        0x59..=0x61 => format!("Num {}", u - 0x58), 0x62 => "Num 0".into(), 0x63 => "Num .".into(), 0x39 => "Caps Lock".into(), 0x46 => "Print Screen".into(),
+        _ => (0u16..=0xFF).find(|vk| crate::mouse::vk_usage(*vk) == Some(u)).and_then(crate::macros::vk_text).unwrap_or_else(|| format!("Key {u:#04x}")),
+    }
+}
+
+/// What a key-map slot does, in words.
+fn keycode_label(c: glance_mouse::akko::KeyCode, fn_layer: bool) -> String {
+    match c {
+        [0, 0, 0, 0] => if fn_layer { "Same as base".into() } else { "Off".into() },
+        [0, 0, u, 0] => hid_name(u),
+        [0, m, u, 0] if (0xE0..=0xE7).contains(&m) => format!("{}+{}", hid_name(m), hid_name(u)),
+        [3, 0, lo, hi] => { let v = u16::from_le_bytes([lo, hi]); KBD_MEDIA.iter().find(|(_, x)| *x == v).map(|(l, _)| l.to_string()).unwrap_or_else(|| format!("Media {v:#06x}")) }
+        [0x0A, 1, 0, 0] => "Fn".into(),
+        _ => "Keyboard function".into(),
+    }
+}
+
+/// A key or combination pressed while recording, as a key-map value (one modifier at most).
+fn keycode_from_vk(vk: u16, mods: &[u8]) -> Option<glance_mouse::akko::KeyCode> {
+    let u = crate::mouse::vk_usage(vk)?;
+    Some([0, mods.first().copied().unwrap_or(0), u, 0])
+}
+
+/// Keyboard tab: lighting, then the board with per-key colours or the key map.
+fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, kc: Option<&crate::config::KbdCfg>, v: KbdView, cx: f32, cw: f32, mut y: f32) -> f32 {
     use glance_mouse::akko::MODES;
-    let line = match &k.error { Some(e) => format!("Cable · firmware {} · {}", k.kb.firmware, crate::config::short(e, 50)), None => format!("Cable · firmware {}", k.kb.firmware) };
-    x.c.text(&line, R::new(cx, y, cw, 22.0), Font::Small, if k.error.is_some() { ORANGE } else { MUTED }, Align::Left);
+    let busy = k.busy.clone();
+    let line = match (&busy, &k.error) {
+        (Some(b), _) => (format!("Cable · firmware {} · {b}", k.kb.firmware), false),
+        (None, Some(e)) => (format!("Cable · firmware {} · {}", k.kb.firmware, crate::config::short(e, 50)), true),
+        _ => (format!("Cable · firmware {}", k.kb.firmware), false),
+    };
+    x.c.text(&line.0, R::new(cx, y, cw, 22.0), Font::Small, if line.1 { ORANGE } else if busy.is_some() { MINT } else { MUTED }, Align::Left);
     y += 30.0;
     let Some(l) = k.light else {
         x.c.text("Lighting could not be read", R::new(cx, y, cw, ROW), Font::Label, MUTED, Align::Left);
         return y + ROW;
     };
-    // Read-only view, kept for keyboards whose writes are not trusted yet.
-    if !KBD_WRITE {
-        let name = glance_mouse::akko::MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
-        for (t, v) in [("Lighting", name), ("Brightness", format!("{} of 4", l.brightness)), ("Colour", if l.mode == 13 { "Set per key".into() } else if l.rainbow { "Rainbow".into() } else { format!("#{:06X}", l.color) })] {
-            x.label(cx, y, 200.0, t, "");
-            x.c.text(&v, R::new(cx + cw - 300.0, y, 300.0, ROW), Font::Label, MUTED, Align::Right);
-            y += ROW;
-        }
-        return y;
-    }
     let set = |f: &dyn Fn(&mut glance_mouse::akko::Light)| { let mut n = l; f(&mut n); Cmd::KbdLight(ki, n) };
-    // The per-key picture (13) can only be shown, not chosen: it needs the picture sent with it.
-    let modes = glance_mouse::akko::modes(&k.kb);
+    // Effects; per-key colours (13) are chosen below, with the picture.
+    let modes: Vec<(u8, &str)> = glance_mouse::akko::modes(&k.kb).into_iter().filter(|(m, _)| *m != 13).collect();
     let name = MODES.iter().find(|(m, _)| *m == l.mode).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Mode {}", l.mode));
     let i = modes.iter().position(|(m, _)| *m == l.mode);
-    // No wrap-around: the ends stop.
     let prev = match i { Some(i) => modes[i.saturating_sub(1)].0, None => modes[0].0 };
     let next = match i { Some(i) => modes[(i + 1).min(modes.len() - 1)].0, None => modes[0].0 };
     let (can_prev, can_next) = match i { Some(i) => (i > 0, i + 1 < modes.len()), None => (true, true) };
@@ -1888,7 +1961,6 @@ fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, cx: f32, cw
     x.c.text(&name, R::new(sx + 28.0, y, 166.0, ROW), Font::Label, TEXT, Align::Center);
     x.icon_button(R::new(sx + 194.0, y + 10.0, 28.0, 28.0), Icon::Up, set(&|n| n.mode = next), "Next effect", can_next);
     y += ROW;
-    if l.mode == 13 { return y; }
     x.label(cx, y, 200.0, "Brightness", "");
     let items: Vec<(String, Cmd, bool)> = (0..=4u8).map(|b| (b.to_string(), set(&|n| n.brightness = b), l.brightness == b)).collect();
     segments(x, cx + cw, y, &items);
@@ -1914,5 +1986,204 @@ fn paint_keyboard(x: &mut Ctx, ki: usize, k: &crate::mouse::KbdLive, cx: f32, cw
         }
         y += ROW;
     }
+    let Some(layout) = glance_mouse::akko::layout(&k.kb) else { return y };
+    y += 4.0; x.divider(cx, y, cw); y += 12.0;
+    // Colours | Keys, and the layer for keys.
+    let items: Vec<(String, Cmd, bool)> = vec![("Per-key colours".into(), Cmd::KbdView(0), v.view == 0), ("Keys".into(), Cmd::KbdView(1), v.view == 1)];
+    let mut bx = cx;
+    for (t, c, on) in items { let w = 24.0 + t.chars().count() as f32 * 7.2; x.button(R::new(bx, y, w, 30.0), &t, c, on, ""); bx += w + 6.0; }
+    if v.view == 1 {
+        let items: Vec<(String, Cmd, bool)> = vec![("Base".into(), Cmd::KbdLayer(false), !v.fn_layer), ("Fn layer".into(), Cmd::KbdLayer(true), v.fn_layer)];
+        segments(x, cx + cw, y - 9.0, &items);
+    }
+    y += 44.0;
+    // The board, scaled to the column (layout canvas 893 x 295).
+    let s = cw / 893.0;
+    let colors: Vec<u32> = kc.map(|c| c.colors.clone()).unwrap_or_default();
+    let layer = if v.fn_layer { k.fnl.as_ref() } else { k.base.as_ref() };
+    let pending = v.pending;
+    for kp in layout {
+        let r = R::new(cx + kp.x * s, y + kp.y * s, kp.w * s - 3.0, kp.h * s - 3.0);
+        let id = x.id(Cmd::KbdKey(kp.slot));
+        let sel = v.slot == Some(kp.slot);
+        if v.view == 0 {
+            let col = colors.get(kp.slot as usize).copied().unwrap_or(0);
+            x.c.fill(r, 4.0, 0x171A20);
+            x.c.fill(r.inset(3.0), 3.0, if col == 0 { 0x0E0F14 } else { col });
+            if x.hot(id) { x.c.stroke(r, 4.0, MUTED, 1.0); }
+        } else {
+            let changed = pending.map(|p| p.contains(&(v.fn_layer, kp.slot))).unwrap_or(false);
+            x.c.fill(r, 4.0, if sel { CARD_HOVER } else if x.hot(id) { CARD } else { 0x171A20 });
+            if changed { x.c.stroke(r, 4.0, ORANGE, 1.0); }
+            let label = match layer { Some(l) => { let c = l[kp.slot as usize]; if c == [0, 0, 0, 0] && v.fn_layer { String::new() } else { keycode_label(c, v.fn_layer) } } None => kp.label.to_string() };
+            let short: String = if label.chars().count() > 6 { label.chars().take(5).collect::<String>() + "…" } else { label };
+            x.c.text(&short, r, Font::Tiny, if layer.is_some() { TEXT } else { MUTED }, Align::Center);
+        }
+        if sel { x.c.stroke(r, 4.0, MINT, 1.5); }
+        x.hits.push(Hit { id, r, tip: kp.label.to_string(), focusable: true });
+    }
+    y += 295.0 * s + 14.0;
+    if v.view == 0 {
+        // Brush, fill, send.
+        x.label(cx, y, 120.0, "Paint", "");
+        let mut px = cx + 90.0;
+        for c in STAGE_COLORS.iter().copied().chain([0u32]) {
+            let r = R::new(px, y + 12.0, 24.0, 24.0);
+            let id = x.id(Cmd::KbdBrush(c));
+            if c == 0 { x.c.circle(r.cx(), r.cy(), 10.0, 0x4A515C, 1.5, false); x.c.line(r.x + 5.0, r.bottom() - 5.0, r.right() - 5.0, r.y + 5.0, 0x4A515C, 1.5); } else { x.c.circle(r.cx(), r.cy(), 10.0, c, 0.0, true); }
+            if v.brush == c { x.c.circle(r.cx(), r.cy(), 13.5, TEXT, 1.5, false); } else if x.hot(id) { x.c.circle(r.cx(), r.cy(), 13.5, MUTED, 1.0, false); }
+            x.hits.push(Hit { id, r, tip: if c == 0 { "Off".into() } else { String::new() }, focusable: true });
+            px += 32.0;
+        }
+        y += ROW;
+        x.button(R::new(cx, y, 110.0, 30.0), "Fill all keys", Cmd::KbdFill, false, "Paint every key with the brush colour");
+        x.button(R::new(cx + cw - 160.0, y, 160.0, 30.0), "Send to keyboard", Cmd::KbdSendPicture(ki), true, "Stores the colours in the keyboard and shows them (takes a few seconds)");
+        return y + 44.0;
+    }
+    // Keys: the chosen key's action.
+    if layer.is_none() {
+        x.button(R::new(cx, y, 140.0, 30.0), if busy.is_some() { "Reading…" } else { "Read key map" }, Cmd::KbdLoadKeys(ki), false, "Reads the keys from the keyboard (a few seconds)");
+        return y + 44.0;
+    }
+    let Some(slot) = v.slot else {
+        x.c.text("Choose a key", R::new(cx, y, cw, 30.0), Font::Small, MUTED, Align::Left);
+        if pending.map(|p| !p.is_empty()).unwrap_or(false) { x.button(R::new(cx + cw - 160.0, y, 160.0, 30.0), "Save to keyboard", Cmd::KbdSaveKeys(ki), true, ""); }
+        return y + 44.0;
+    };
+    let cur = layer.map(|l| l[slot as usize]).unwrap_or([0; 4]);
+    let kname = layout.iter().find(|kp| kp.slot == slot).map(|kp| kp.label).unwrap_or("");
+    x.c.text(&format!("{} key{}", if kname.is_empty() { "Space" } else { kname }, if v.fn_layer { " · Fn layer" } else { "" }), R::new(cx, y, 300.0, 20.0), Font::Small, MUTED, Align::Left);
+    y += 22.0;
+    let capturing = v.capture;
+    let fw = cw - 2.0 * 6.0 - 110.0 - 118.0;
+    let fr = R::new(cx, y, fw, 32.0);
+    x.c.fill(fr, 8.0, if capturing { 0x0E0F14 } else { CARD });
+    x.c.stroke(fr, 8.0, if capturing { MINT } else { LINE }, 1.0);
+    x.c.text(&if capturing { "Press a key or combination…".to_string() } else { keycode_label(cur, v.fn_layer) }, R::new(fr.x + 12.0, fr.y, fr.w - 24.0, fr.h), Font::Label, TEXT, Align::Left);
+    x.button(R::new(cx + fw + 6.0, y + 1.0, 110.0, 30.0), if capturing { "Cancel" } else { "Record" }, Cmd::KbdRecord, capturing, "Press the key or combination this key should send; Esc cancels");
+    x.button(R::new(cx + fw + 122.0, y + 1.0, 118.0, 30.0), "Default", Cmd::KbdDefault(ki), false, "Back to what it was before Glance changed it");
+    y += 42.0;
+    let mut px = cx;
+    let mut specials: Vec<(String, glance_mouse::akko::KeyCode)> = vec![(if v.fn_layer { "Same as base".into() } else { "Off".into() }, [0, 0, 0, 0])];
+    specials.extend(KBD_MEDIA.iter().map(|(l, u)| (l.to_string(), { let [lo, hi] = u.to_le_bytes(); [3, 0, lo, hi] })));
+    for (label, code) in specials {
+        let w = 22.0 + label.chars().count() as f32 * 7.0;
+        if px + w > cx + cw { px = cx; y += 38.0; }
+        x.button(R::new(px, y, w, 30.0), &label, Cmd::KbdSet(slot, code), cur == code, "");
+        px += w + 6.0;
+    }
+    y += 42.0;
+    if pending.map(|p| !p.is_empty()).unwrap_or(false) {
+        x.button(R::new(cx + cw - 160.0, y, 160.0, 30.0), "Save to keyboard", Cmd::KbdSaveKeys(ki), true, "Writes the changed layers to the keyboard (a few seconds)");
+        y += 44.0;
+    }
     y
+}
+
+/// The keyboard shown on the Devices page, from the worker's list.
+fn kbd_live(app: &App) -> Option<crate::mouse::KbdLive> {
+    let i = app.settings.as_ref()?.kbd_sel?;
+    app.mice.snapshot().keyboards.get(i).cloned()
+}
+
+/// Sets the chosen key of the shown layer to `code` (kept until "Save to keyboard").
+fn kbd_assign(app: &mut App, code: glance_mouse::akko::KeyCode) {
+    let Some(s) = app.settings.as_mut() else { return };
+    let (Some(i), Some(slot), fnl) = (s.kbd_sel, s.kbd_slot, s.kbd_fn) else { return };
+    if let Ok(mut st) = app.mice.state.lock() {
+        if let Some(k) = st.keyboards.get_mut(i) {
+            let layer = if fnl { k.fnl.as_mut() } else { k.base.as_mut() };
+            if let Some(l) = layer { l[slot as usize] = code; }
+        }
+    }
+    if !s.kbd_pending.contains(&(fnl, slot)) { s.kbd_pending.push((fnl, slot)); }
+    win::invalidate(s.surface.hwnd);
+}
+
+fn run_kbd(app: &mut App, cmd: Cmd) {
+    let hwnd = match app.settings.as_ref() { Some(s) => s.surface.hwnd, None => return };
+    let live = kbd_live(app);
+    match cmd {
+        Cmd::KbdView(v) => {
+            if let Some(s) = app.settings.as_mut() { s.kbd_view = v; s.kbd_slot = None; }
+            if v == 1 { if let Some(k) = &live { if k.base.is_none() && k.busy.is_none() { app.mice.load_keys(&k.kb); } } }
+        }
+        Cmd::KbdLayer(f) => { if let Some(s) = app.settings.as_mut() { s.kbd_fn = f; } }
+        Cmd::KbdKey(slot) => {
+            let view = app.settings.as_ref().map(|s| s.kbd_view).unwrap_or(0);
+            if view == 0 {
+                let Some(k) = &live else { return };
+                let brush = app.settings.as_ref().map(|s| s.kbd_brush).unwrap_or(0);
+                let fill = k.light.map(|l| l.color).unwrap_or(0xF1F3F6);
+                app.cfg.keyboard_mut(&k.kb.key, fill).colors[slot as usize] = brush;
+                app.cfg.save();
+            } else if let Some(s) = app.settings.as_mut() {
+                s.kbd_slot = if s.kbd_slot == Some(slot) { None } else { Some(slot) };
+                s.kbd_capture = false;
+            }
+        }
+        Cmd::KbdBrush(c) => { if let Some(s) = app.settings.as_mut() { s.kbd_brush = c; } }
+        Cmd::KbdFill => {
+            let Some(k) = &live else { return };
+            let brush = app.settings.as_ref().map(|s| s.kbd_brush).unwrap_or(0);
+            let slots: Vec<u8> = glance_mouse::akko::layout(&k.kb).map(|l| l.iter().map(|kp| kp.slot).collect()).unwrap_or_default();
+            let c = app.cfg.keyboard_mut(&k.kb.key, brush);
+            for s in slots { c.colors[s as usize] = brush; }
+            app.cfg.save();
+        }
+        Cmd::KbdSendPicture(_) => {
+            let Some(k) = &live else { return };
+            let fill = k.light.map(|l| l.color).unwrap_or(0xF1F3F6);
+            let colors = app.cfg.keyboard_mut(&k.kb.key, fill).colors.clone();
+            app.cfg.save();
+            app.mice.send_picture(&k.kb, colors);
+        }
+        Cmd::KbdLoadKeys(_) => { if let Some(k) = &live { app.mice.load_keys(&k.kb); } }
+        Cmd::KbdSaveKeys(_) => {
+            let Some(k) = &live else { return };
+            let pending = app.settings.as_ref().map(|s| s.kbd_pending.clone()).unwrap_or_default();
+            let base = pending.iter().any(|(f, _)| !*f).then(|| k.base.clone()).flatten();
+            let fnl = pending.iter().any(|(f, _)| *f).then(|| k.fnl.clone()).flatten();
+            app.mice.save_keys(&k.kb, base, fnl);
+            if let Some(s) = app.settings.as_mut() { s.kbd_pending.clear(); }
+        }
+        Cmd::KbdRecord => {
+            let on = !app.settings.as_ref().map(|s| s.kbd_capture).unwrap_or(false);
+            if on {
+                unsafe { let _ = UnregisterHotKey(Some(app.main), 1); let _ = UnregisterHotKey(Some(app.main), 2); }
+                crate::keyhook::uninstall();
+            } else {
+                app.register_hotkeys();
+            }
+            if let Some(s) = app.settings.as_mut() { s.kbd_capture = on; unsafe { let _ = SetFocus(Some(s.surface.hwnd)); } }
+        }
+        Cmd::KbdDefault(_) => {
+            let Some(k) = &live else { return };
+            let (fnl, slot) = match app.settings.as_ref() { Some(s) => (s.kbd_fn, s.kbd_slot), None => return };
+            let Some(slot) = slot else { return };
+            let orig = if fnl { k.orig_fn.as_ref() } else { k.orig_base.as_ref() };
+            if let Some(o) = orig { kbd_assign(app, o[slot as usize]); }
+        }
+        Cmd::KbdSet(_, code) => kbd_assign(app, code),
+        _ => {}
+    }
+    win::invalidate(hwnd);
+}
+
+/// `--preview`: a keyboard tab (sample 3098B), colours (`view` 0) or keys (1) with a chosen key.
+pub fn preview_keyboard(c: &mut Canvas, view: u8) -> f32 {
+    let mut hits = Vec::new();
+    let mut cmds = Vec::new();
+    let mut x = Ctx { c, hits: &mut hits, cmds: &mut cmds, hover: Id::None };
+    let (kb, light) = glance_mouse::akko::demo();
+    let mut k = crate::mouse::KbdLive::new(kb, Ok(light));
+    let base: Vec<glance_mouse::akko::KeyCode> = (0..128u8).map(|i| [0, 0, 0x04 + i % 26, 0]).collect();
+    k.base = Some(base.clone());
+    k.fnl = Some(vec![[0; 4]; 128]);
+    let colors: Vec<u32> = (0..128).map(|i| STAGE_COLORS[(i / 6) % STAGE_COLORS.len()]).collect();
+    let kc = crate::config::KbdCfg { key: k.kb.key.clone(), colors };
+    let pending = [(false, 8u8)];
+    let v = KbdView { view, fn_layer: false, slot: if view == 1 { Some(8) } else { None }, brush: STAGE_COLORS[6], capture: false, pending: Some(&pending) };
+    let cw = W - NAV_W - 56.0;
+    paint_keyboard(&mut x, 0, &k, Some(&kc), v, 28.0, cw, 22.0)
 }

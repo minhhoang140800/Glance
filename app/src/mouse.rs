@@ -38,6 +38,31 @@ pub struct KbdLive {
     pub kb: glance_mouse::akko::Keyboard,
     pub light: Option<glance_mouse::akko::Light>,
     pub error: Option<String>,
+    /// Key map of the active profile once read: base and Fn layers (edited in place until saved),
+    /// and the layers as they were before Glance changed anything (from the backup).
+    pub profile: Option<u8>,
+    pub base: Option<Vec<glance_mouse::akko::KeyCode>>,
+    pub fnl: Option<Vec<glance_mouse::akko::KeyCode>>,
+    pub orig_base: Option<Vec<glance_mouse::akko::KeyCode>>,
+    pub orig_fn: Option<Vec<glance_mouse::akko::KeyCode>>,
+    /// A long operation in progress ("Reading keys…").
+    pub busy: Option<String>,
+}
+
+impl KbdLive {
+    pub fn new(kb: glance_mouse::akko::Keyboard, light: Result<glance_mouse::akko::Light, String>) -> KbdLive {
+        KbdLive { kb, light: light.as_ref().ok().copied(), error: light.err(), profile: None, base: None, fnl: None, orig_base: None, orig_fn: None, busy: None }
+    }
+}
+
+/// Key-map layer as saved before Glance's first change (kept in %APPDATA%\Glance\akko-backup).
+fn layer_backup(kb: &glance_mouse::akko::Keyboard, profile: u8, fn_layer: bool, now: &[glance_mouse::akko::KeyCode]) -> Vec<glance_mouse::akko::KeyCode> {
+    let dir = crate::config::Config::dir().join("akko-backup");
+    let file = dir.join(format!("{}-p{}-{}.bin", kb.key.replace(':', "_"), profile, if fn_layer { "fn" } else { "base" }));
+    if let Ok(b) = std::fs::read(&file) { if b.len() == 512 { return b.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect(); } }
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&file, now.iter().flatten().copied().collect::<Vec<u8>>());
+    now.to_vec()
 }
 
 enum Cmd {
@@ -46,6 +71,9 @@ enum Cmd {
     Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
     /// New lighting for keyboard `key`.
     Light { kb: glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light },
+    KbdLoad { kb: glance_mouse::akko::Keyboard },
+    KbdSave { kb: glance_mouse::akko::Keyboard, base: Option<Vec<glance_mouse::akko::KeyCode>>, fnl: Option<Vec<glance_mouse::akko::KeyCode>> },
+    KbdPicture { kb: glance_mouse::akko::Keyboard, colors: Vec<u32> },
 }
 
 pub struct Mice {
@@ -67,7 +95,7 @@ pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
 /// keyboard hook turns it into the macro.
 pub const F13_USAGE: u8 = 0x68;
 
-fn vk_usage(vk: u16) -> Option<u8> {
+pub fn vk_usage(vk: u16) -> Option<u8> {
     Some(match vk {
         0x41..=0x5A => (vk - 0x41 + 0x04) as u8,
         0x31..=0x39 => (vk - 0x31 + 0x1E) as u8,
@@ -129,6 +157,10 @@ impl Mice {
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
 
     pub fn set_light(&self, kb: &glance_mouse::akko::Keyboard, light: glance_mouse::akko::Light) { let _ = self.tx.send(Cmd::Light { kb: kb.clone(), light }); }
+    pub fn load_keys(&self, kb: &glance_mouse::akko::Keyboard) { self.busy(kb, "reading the keys…"); let _ = self.tx.send(Cmd::KbdLoad { kb: kb.clone() }); }
+    pub fn save_keys(&self, kb: &glance_mouse::akko::Keyboard, base: Option<Vec<glance_mouse::akko::KeyCode>>, fnl: Option<Vec<glance_mouse::akko::KeyCode>>) { self.busy(kb, "saving the keys…"); let _ = self.tx.send(Cmd::KbdSave { kb: kb.clone(), base, fnl }); }
+    pub fn send_picture(&self, kb: &glance_mouse::akko::Keyboard, colors: Vec<u32>) { self.busy(kb, "sending the colours…"); let _ = self.tx.send(Cmd::KbdPicture { kb: kb.clone(), colors }); }
+    fn busy(&self, kb: &glance_mouse::akko::Keyboard, what: &str) { if let Ok(mut st) = self.state.lock() { if let Some(k) = st.keyboards.iter_mut().find(|k| &k.kb == kb) { k.busy = Some(what.to_string()); k.error = None; } } }
 
     pub fn snapshot(&self) -> State { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -220,6 +252,50 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
         }
         match cmd {
             Some(Cmd::Scan) => { scan(&state, &mut wanted, main); last_scan = Instant::now(); }
+            Some(Cmd::KbdLoad { kb }) => {
+                let r = locked(|| -> Result<_, String> {
+                    let p = glance_mouse::akko::profile(&kb)?;
+                    Ok((p, glance_mouse::akko::read_layer(&kb, p, false)?, glance_mouse::akko::read_layer(&kb, p, true)?))
+                });
+                let mut st = state.lock().unwrap();
+                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) {
+                    k.busy = None;
+                    match r {
+                        Ok((p, b, f)) => {
+                            k.orig_base = Some(layer_backup(&kb, p, false, &b));
+                            k.orig_fn = Some(layer_backup(&kb, p, true, &f));
+                            k.profile = Some(p); k.base = Some(b); k.fnl = Some(f); k.error = None;
+                        }
+                        Err(e) => { crate::log(&format!("keyboard {}: key map not read: {e}", kb.name)); k.error = Some(e); }
+                    }
+                }
+                drop(st);
+                post(main);
+            }
+            Some(Cmd::KbdSave { kb, base, fnl }) => {
+                let p = state.lock().unwrap().keyboards.iter().find(|k| k.kb == kb).and_then(|k| k.profile).unwrap_or(0);
+                let r = locked(|| -> Result<(), String> {
+                    if let Some(b) = &base { glance_mouse::akko::write_layer(&kb, p, false, b)?; }
+                    if let Some(f) = &fnl { glance_mouse::akko::write_layer(&kb, p, true, f)?; }
+                    Ok(())
+                });
+                if let Err(e) = &r { crate::log(&format!("keyboard {}: keys not saved: {e}", kb.name)); }
+                let mut st = state.lock().unwrap();
+                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) { k.busy = None; k.error = r.err(); }
+                drop(st);
+                post(main);
+            }
+            Some(Cmd::KbdPicture { kb, colors }) => {
+                let r = locked(|| glance_mouse::akko::write_picture(&kb, &colors).and_then(|_| glance_mouse::akko::read_light(&kb)));
+                if let Err(e) = &r { crate::log(&format!("keyboard {}: colours not sent: {e}", kb.name)); }
+                let mut st = state.lock().unwrap();
+                if let Some(k) = st.keyboards.iter_mut().find(|k| k.kb == kb) {
+                    k.busy = None;
+                    match r { Ok(l) => { k.light = Some(l); k.error = None; } Err(e) => k.error = Some(e) }
+                }
+                drop(st);
+                post(main);
+            }
             Some(Cmd::Light { kb, mut light }) => {
                 // Only the newest of a burst of clicks for this keyboard is sent.
                 while let Ok(next) = rx.try_recv() {
@@ -317,11 +393,14 @@ fn apply(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, st
 
 fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String, (usize, glance_mouse::Settings)>, main: isize) {
     let found = locked(glance_mouse::scan);
-    let kbs: Vec<KbdLive> = locked(|| glance_mouse::scan_keyboards().into_iter().map(|kb| {
-        let r = glance_mouse::akko::read_light(&kb);
-        KbdLive { kb, light: r.as_ref().ok().copied(), error: r.err() }
-    }).collect());
+    let mut kbs: Vec<KbdLive> = locked(|| glance_mouse::scan_keyboards().into_iter().map(|kb| { let r = glance_mouse::akko::read_light(&kb); KbdLive::new(kb, r) }).collect());
     let mut st = state.lock().unwrap();
+    // A key map already read (and maybe being edited) survives a rescan of the same keyboard.
+    for k in &mut kbs {
+        if let Some(o) = st.keyboards.iter().find(|o| o.kb == k.kb) {
+            k.profile = o.profile; k.base = o.base.clone(); k.fnl = o.fnl.clone(); k.orig_base = o.orig_base.clone(); k.orig_fn = o.orig_fn.clone(); k.busy = o.busy.clone();
+        }
+    }
     for k in &kbs { if !st.keyboards.iter().any(|o| o.kb.key == k.kb.key) { crate::log(&format!("keyboard found: {} [{}] firmware {}", k.kb.name, k.kb.key, k.kb.firmware)); } }
     st.keyboards = kbs;
     let before: Vec<String> = st.mice.iter().map(|l| l.mouse.key.clone()).collect();

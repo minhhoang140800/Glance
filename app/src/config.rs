@@ -229,6 +229,16 @@ pub struct Config {
     pub tray_strip: bool,
     /// Mice configured in Settings › Mouse, four profiles each.
     pub mice: Vec<MouseCfg>,
+    /// Keyboards with a per-key colour picture made in Glance.
+    pub keyboards: Vec<KbdCfg>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KbdCfg {
+    pub key: String,
+    /// 0xRRGGBB per key-map slot (128); 0 = off.
+    pub colors: Vec<u32>,
 }
 
 impl Default for Config {
@@ -262,6 +272,7 @@ impl Default for Config {
             welcomed: false,
             tray_strip: false,
             mice: Vec::new(),
+            keyboards: Vec::new(),
         }
     }
 }
@@ -327,6 +338,13 @@ impl Config {
     }
 
     pub fn mouse(&self, key: &str) -> Option<&MouseCfg> { self.mice.iter().find(|m| m.key == key) }
+
+    /// The keyboard's picture settings, created (every key `fill`) on first use.
+    pub fn keyboard_mut(&mut self, key: &str, fill: u32) -> &mut KbdCfg {
+        if let Some(i) = self.keyboards.iter().position(|k| k.key == key) { let k = &mut self.keyboards[i]; k.colors.resize(128, fill); return k; }
+        self.keyboards.push(KbdCfg { key: key.to_string(), colors: vec![fill; 128] });
+        self.keyboards.last_mut().unwrap()
+    }
 
     /// Profile index for the foreground app `exe` (lower case file name): the first profile 2..4 that
     /// lists it, else profile 1.
