@@ -800,6 +800,9 @@ impl App {
     pub fn start_capture_mode(&mut self, from_panel: bool, qr_only: bool) {
         if self.capturing { return; }
         self.capturing = true;
+        // Dragging the area uses the default mouse profile, also over a game that has its own.
+        self.mice.capture.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.apply_mouse(None);
         self.panel_before_capture = from_panel && self.cfg.pinned && win::is_visible(self.panel.hwnd);
         self.hide_panel();
         self.hide_tip();
@@ -807,6 +810,7 @@ impl App {
         let opts = glance_capture::CaptureOptions { default_color: self.cfg.pen_color, accent: gfx::MINT, save_dir: self.cfg.save_dir(), qr_only };
         let result = self.capture_result.clone();
         let ocr_result = self.ocr_result.clone();
+        let mouse_capture = self.mice.capture.clone();
         let main = self.main.0 as isize;
         let delay = if from_panel { 180 } else { 30 };
         std::thread::Builder::new().name("capture".into()).spawn(move || {
@@ -817,6 +821,9 @@ impl App {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             let mut r = std::panic::catch_unwind(|| glance_capture::run(&opts)).unwrap_or_else(|_| Err("capture crashed".into()));
+            // The app behind gets its mouse profile back now, not after the text is read.
+            mouse_capture.store(false, std::sync::atomic::Ordering::Relaxed);
+            unsafe { let _ = PostMessageW(Some(HWND(main as _)), crate::mouse::WM_APP_FOREGROUND, WPARAM(0), LPARAM(0)); }
             if let Ok(glance_capture::CaptureOutcome::Text { width, height, grey }) = &mut r {
                 let text = crate::ocr::extract(*width, *height, grey);
                 *ocr_result.lock().unwrap() = Some(text);
@@ -1390,6 +1397,8 @@ impl App {
     /// A short notice near the bar when a mouse switches profile because another app came to the
     /// front (not while its profiles are being edited in Settings, nor for the first profile seen).
     fn profile_notice(&mut self) {
+        // A screenshot borrows profile 1 for a moment: nothing to tell.
+        if self.mice.capture.load(std::sync::atomic::Ordering::Relaxed) { return; }
         if self.mice.editing.is_some() { self.profile_shown.clear(); return; }
         let mut changed = None;
         for l in self.mice.snapshot().mice {

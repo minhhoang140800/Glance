@@ -4,6 +4,7 @@
 //! (power cycle, receiver or cable plugged) and keeps the onboard slot of ATK mice in sync.
 use crate::config::{MouseCfg, MouseProfile};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -92,8 +93,9 @@ fn layer_backup(kb: &glance_mouse::akko::Keyboard, profile: u8, fn_layer: bool, 
 
 enum Cmd {
     Scan,
-    /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it.
-    Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool },
+    /// Make `profile` active on mouse `key` with these settings; `store` = the user edited it,
+    /// `temp` = only while a screenshot is taken (the DPI stage in use comes back afterwards).
+    Apply { key: String, profile: usize, s: glance_mouse::Settings, store: bool, temp: bool },
     /// Glance stops setting mouse `key` (it is not given its profile again when it comes back).
     Release { key: String },
     /// New lighting for keyboard `key`.
@@ -114,6 +116,8 @@ pub struct Mice {
     pub recent: Vec<String>,
     /// Settings › Mouse is showing this (mouse key, profile tab): it wins over the foreground rule.
     pub editing: Option<(String, usize)>,
+    /// The screenshot overlay is up: profile 1 is used whatever app is behind it.
+    pub capture: Arc<AtomicBool>,
 }
 
 pub fn to_settings(p: &MouseProfile) -> glance_mouse::Settings {
@@ -196,7 +200,7 @@ impl Mice {
         // The app in front when Glance starts (after an update, often a game) counts at once.
         let first = foreground_exe();
         let last_app = if first == "glance.exe" { String::new() } else { first };
-        Mice { tx, state, last_app, recent: Vec::new(), editing: None }
+        Mice { tx, state, last_app, recent: Vec::new(), editing: None, capture: Default::default() }
     }
 
     pub fn rescan(&self) { let _ = self.tx.send(Cmd::Scan); }
@@ -228,6 +232,7 @@ impl Mice {
 
     /// Profile each connected mouse should use now.
     pub fn wanted(&self, cfg: &crate::config::Config, key: &str) -> usize {
+        if self.capture.load(Ordering::Relaxed) { return 0; }
         if let Some((k, p)) = &self.editing { if k == key { return *p; } }
         cfg.mouse_profile_for(key, &self.last_app)
     }
@@ -242,7 +247,7 @@ impl Mice {
             let store = store_key == Some(l.mouse.key.as_str());
             if want != l.active || store {
                 if let Some(p) = mc.profiles.get(want) {
-                    let _ = self.tx.send(Cmd::Apply { key: l.mouse.key.clone(), profile: want, s: to_settings(p), store });
+                    let _ = self.tx.send(Cmd::Apply { key: l.mouse.key.clone(), profile: want, s: to_settings(p), store, temp: self.capture.load(Ordering::Relaxed) });
                 }
             }
         }
@@ -294,6 +299,8 @@ fn locked<R>(f: impl FnOnce() -> R) -> R { glance_battery::exclusive(f) }
 fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
     // Settings each mouse should have, so a mouse that comes back gets them again.
     let mut wanted: std::collections::HashMap<String, (usize, glance_mouse::Settings)> = Default::default();
+    // Mice on profile 1 for a screenshot: the profile they had, and the DPI in use on single-slot mice.
+    let mut before_capture: std::collections::HashMap<String, (usize, Option<u32>)> = Default::default();
     let mut last_check = Instant::now();
     let mut last_scan = Instant::now();
     let mut online: std::collections::HashMap<String, bool> = Default::default();
@@ -312,7 +319,7 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
         if let Some(Cmd::Apply { .. }) = &cmd {
             while let Ok(next) = rx.try_recv() {
                 match (&mut cmd, next) {
-                    (Some(Cmd::Apply { key, profile, s, store }), Cmd::Apply { key: k2, profile: p2, s: s2, store: st2 }) if *key == k2 => { *profile = p2; *s = s2; *store |= st2; }
+                    (Some(Cmd::Apply { key, profile, s, store, temp }), Cmd::Apply { key: k2, profile: p2, s: s2, store: st2, temp: t2 }) if *key == k2 => { *profile = p2; *s = s2; *store |= st2; *temp = t2; }
                     (_, Cmd::Scan) => { scan(&state, &mut wanted, main); }
                     (_, other) => { pending.push(other); }
                 }
@@ -425,11 +432,35 @@ fn worker(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, main: isize) {
                 post(main);
             }
             Some(Cmd::Release { key }) => { wanted.remove(&key); }
-            Some(Cmd::Apply { key, profile, s, store }) => {
-                let m = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).map(|l| l.mouse.clone());
+            Some(Cmd::Apply { key, profile, s, store, temp }) => {
+                let live = state.lock().unwrap().mice.iter().find(|l| l.mouse.key == key).cloned();
+                // Sent twice while the first one was being applied: a second pass would undo the kept stage.
+                if !store && live.as_ref().is_some_and(|l| l.active == profile && l.error.is_none()) && wanted.get(&key).is_some_and(|w| w.0 == profile && w.1 == s) { continue; }
+                let active = live.as_ref().map(|l| l.active);
+                let m = live.map(|l| l.mouse);
+                // Back from a screenshot: the DPI stage picked with the mouse's button stays.
+                let mut back = None;
+                if temp {
+                    if let (Some(m), Some(a)) = (&m, active) {
+                        if !before_capture.contains_key(&key) {
+                            // Onboard slots remember their stage; other mice are asked before the change.
+                            let dpi = if m.caps.profiles > 1 { None } else { locked(|| glance_mouse::read(m)).ok().and_then(|r| r.dpi.get(r.stage as usize).copied()) };
+                            before_capture.insert(key.clone(), (a, dpi));
+                        }
+                    }
+                } else if let Some((p, dpi)) = before_capture.remove(&key) {
+                    if p == profile && !store { back = Some(dpi); }
+                }
                 wanted.insert(key.clone(), (profile, s.clone()));
                 if let Some(m) = m {
-                    let r = locked(|| apply(&m, profile, &s, store));
+                    let r = match back {
+                        Some(dpi) => {
+                            let resume = || locked(|| resume(&m, profile, &s, dpi));
+                            // Once more on a radio hiccup: the game must not stay on profile 1.
+                            resume().or_else(|_| { std::thread::sleep(Duration::from_millis(150)); resume() })
+                        }
+                        None => locked(|| apply(&m, profile, &s, store)),
+                    };
                     if let Err(e) = &r { crate::log(&format!("mouse {}: profile {} not applied: {e}", m.name, profile + 1)); }
                     let mut st = state.lock().unwrap();
                     if let Some(l) = st.mice.iter_mut().find(|l| l.mouse.key == key) { l.active = profile; l.error = r.err(); }
@@ -543,6 +574,21 @@ fn apply(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, st
     } else {
         glance_mouse::apply_live(m, s)
     }
+}
+
+/// `apply` after a screenshot, keeping the DPI stage that was in use: the one the onboard slot
+/// remembers, or the one with `dpi` (read before the screenshot) on single-slot mice.
+fn resume(m: &glance_mouse::Mouse, profile: usize, s: &glance_mouse::Settings, dpi: Option<u32>) -> Result<(), String> {
+    let mut s = s.clone();
+    if m.caps.profiles > 1 {
+        if let Some(v) = vendor_running(m.family) { return Err(format!("{v} is running: quit it so Glance can set this mouse")); }
+        glance_mouse::select_profile(m, profile as u8)?;
+        let cur = glance_mouse::read(m)?;
+        if cur.dpi == s.dpi { s.stage = cur.stage; }
+    } else if let Some(i) = dpi.and_then(|d| s.dpi.iter().position(|x| *x == d)) {
+        s.stage = i as u8;
+    }
+    apply(m, profile, &s, false)
 }
 
 fn scan(state: &Arc<Mutex<State>>, wanted: &mut std::collections::HashMap<String, (usize, glance_mouse::Settings)>, main: isize) {
@@ -668,5 +714,20 @@ mod tests {
         assert_eq!(to_settings(&p).dpi_button, Some((0, F13_USAGE)));
         p.dpi_button = b("", false);
         assert_eq!(to_settings(&p).dpi_button, None);
+    }
+
+    #[test]
+    fn screenshot_uses_the_default_profile() {
+        let mut cfg = crate::config::Config::default();
+        let mut game = crate::config::MouseProfile::default();
+        game.apps = vec!["gta5_enhanced.exe".into()];
+        cfg.mice.push(MouseCfg { key: "m".into(), name: "M".into(), imported: true, dpi_imported: true, profiles: vec![Default::default(), game] });
+        let (tx, _rx) = channel();
+        let mice = Mice { tx, state: Default::default(), last_app: "gta5_enhanced.exe".into(), recent: Vec::new(), editing: None, capture: Default::default() };
+        assert_eq!(mice.wanted(&cfg, "m"), 1);
+        mice.capture.store(true, Ordering::Relaxed);
+        assert_eq!(mice.wanted(&cfg, "m"), 0);
+        mice.capture.store(false, Ordering::Relaxed);
+        assert_eq!(mice.wanted(&cfg, "m"), 1);
     }
 }
